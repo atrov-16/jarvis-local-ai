@@ -66,6 +66,8 @@ class GitToolInput(BaseModel):
 class GitTool(BaseTool):
     """Tool for read-only Git repository operations."""
 
+    path_arguments = ("path",)
+
     def __init__(self, runner: CommandRunner) -> None:
         super().__init__(
             name="git",

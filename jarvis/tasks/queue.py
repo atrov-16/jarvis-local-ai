@@ -26,6 +26,7 @@ from typing import Any
 
 from jarvis.approvals.broker import ApprovalBroker
 from jarvis.approvals.models import ApprovalActionType, ProposedAction, RiskLevel
+from jarvis.approvals.scope import is_outside_workspace
 from jarvis.core.event_bus import EventBus
 from jarvis.memory.store import MemoryStore
 from jarvis.models.router import ModelRouter
@@ -215,9 +216,14 @@ class TaskQueue:
                 context_id=project_id,
             )
 
-            # Simple workspace check for now
-            is_outside = False # Placeholder for path-level checks
-            risk_level = await self._approval_broker.get_risk_level(proposed_action, tool_category, is_outside)
+            # The same workspaces judge the call here and confine the tool when it runs.
+            workspaces = (
+                await unit.repositories.projects.list_workspaces(project_id) if project_id else []
+            )
+            is_outside = is_outside_workspace(tool, step["input_json"], workspaces)
+            risk_level = await self._approval_broker.get_risk_level(
+                proposed_action, tool_category, is_outside
+            )
 
             needs_approval = (risk_level != RiskLevel.LOW) or bool(current_step["requires_approval"])
 
@@ -302,19 +308,13 @@ class TaskQueue:
             )
 
         # 3. Context Preparation
-        async with self._uow.begin() as unit:
-            assert unit.repositories is not None
-            workspaces = []
-            if project_id:
-                workspaces = await unit.repositories.projects.list_workspaces(project_id)
-
-            context = {
-                "uow": self._uow,
-                "project_id": project_id,
-                "task_id": task_id,
-                "current_task_id": task_id,
-                "workspaces": workspaces
-            }
+        context: dict[str, Any] = {
+            "uow": self._uow,
+            "project_id": project_id,
+            "task_id": task_id,
+            "current_task_id": task_id,
+            "workspaces": workspaces,
+        }
 
         # 4. Actual Execution
         result = await self._tool_executor.execute_step(

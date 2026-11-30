@@ -359,3 +359,57 @@ def test_task_detail_events_carry_the_same_seq(client, app, tools):
 
     detail = [e["seq"] for e in task["events"]]
     assert detail == [e["seq"] for e in client.get(f"/v1/tasks/{task_id}/events").json()]
+
+
+# --- Outside the workspace (Phase 18) -----------------------------------------------------------
+
+
+@pytest.fixture
+def workspace(client, tmp_path):
+    """A workspace linked to the current project, with a file next to it that is outside."""
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "notes.txt").write_text("inside")
+    (tmp_path / "secret.txt").write_text("outside")
+    project_id = client.get("/v1/projects/current").json()["id"]
+    created = client.post("/v1/workspaces", json={"name": "ws", "path": str(root)})
+    link = f"/v1/projects/{project_id}/workspaces/{created.json()['id']}"
+    assert client.post(link).status_code == 200
+    return root
+
+
+def submit(client, request="Read it") -> str:
+    return client.post("/v1/tasks", json={"user_request": request}).json()["id"]
+
+
+def test_a_read_inside_the_workspace_runs_without_asking(client, app, workspace):
+    script(app, tool_reply(("read_file", {"path": "notes.txt"}, "call_1")), text_reply("Done."))
+    task_id = submit(client)
+
+    task = wait_for(client, task_id, lambda t: t["status"] == "completed")
+
+    assert task["steps"][0]["status"] == "completed"
+    assert task["steps"][0]["risk_level"] is None
+    assert client.get("/v1/approvals").json() == []
+
+
+def test_a_read_outside_the_workspace_is_asked_about_first(client, app, workspace):
+    script(app, tool_reply(("read_file", {"path": "../secret.txt"}, "call_1")))
+    task_id = submit(client)
+
+    task = wait_for(client, task_id, waiting_step)
+
+    assert task["status"] == "paused"
+    assert task["steps"][0]["risk_level"] == "high"
+
+
+def test_approving_an_outside_read_does_not_let_it_leave_the_workspace(client, app, workspace):
+    script(app, tool_reply(("read_file", {"path": "../secret.txt"}, "call_1")), text_reply("No."))
+    task_id = submit(client)
+    step_id = wait_for(client, task_id, waiting_step)["steps"][0]["id"]
+
+    client.post(f"/v1/tasks/{task_id}/steps/{step_id}/approve", json={})
+    task = wait_for(client, task_id, lambda t: t["status"] == "completed")
+
+    assert task["steps"][0]["status"] == "failed"
+    assert "outside allowed workspaces" in task["steps"][0]["error"]
