@@ -14,7 +14,7 @@ from _agent_helpers import EchoTool, ScriptedModel, WriteTool, text_reply, tool_
 from fastapi.testclient import TestClient
 
 from jarvis.api.http import create_app
-from jarvis.config.models import JarvisConfig, MemoryConfig
+from jarvis.config.models import ApprovalsConfig, JarvisConfig, MemoryConfig
 from jarvis.config.secrets import SecretManager
 from jarvis.core.event_bus import EventBus
 from jarvis.models.schemas import ToolCall
@@ -413,3 +413,94 @@ def test_approving_an_outside_read_does_not_let_it_leave_the_workspace(client, a
 
     assert task["steps"][0]["status"] == "failed"
     assert "outside allowed workspaces" in task["steps"][0]["error"]
+
+
+# --- Approval tiers (Phase 18) ------------------------------------------------------------------
+
+
+def events_of(client, task_id, event_type) -> list[dict]:
+    events = client.get(f"/v1/tasks/{task_id}/events", params={"limit": 500}).json()
+    return [
+        {**e, "payload": json.loads(e["payload_json"] or "null")}
+        for e in events
+        if e["event_type"] == event_type
+    ]
+
+
+def test_an_automatic_call_is_audited_with_its_tier(client, app, workspace):
+    script(app, tool_reply(("read_file", {"path": "notes.txt"}, "call_1")), text_reply("Done."))
+    task_id = submit(client)
+    wait_for(client, task_id, lambda t: t["status"] == "completed")
+
+    [audit] = events_of(client, task_id, "auto_approved")
+    [started] = events_of(client, task_id, "step_started")
+
+    assert audit["payload"] == {
+        "tier": "auto",
+        "risk_level": "low",
+        "tool_call_id": "call_1",
+        "tool_name": "read_file",
+    }
+    assert audit["step_id"] == started["step_id"]
+    assert audit["seq"] < started["seq"]
+
+
+@pytest.mark.parametrize(
+    ("call", "tier"),
+    [
+        (("write_file", {"path": "new.txt", "content": "x"}), "batch"),
+        (("delete_file", {"path": "notes.txt"}), "always_ask"),
+        (("git", {"operation": "push"}), "always_ask"),
+        (("read_file", {"path": ".env"}), "always_ask"),
+    ],
+)
+def test_a_call_that_is_asked_about_says_its_tier(client, app, workspace, call, tier):
+    script(app, tool_reply((*call, "call_1")))
+    task_id = submit(client, "Do it")
+    wait_for(client, task_id, waiting_step)
+
+    [asked] = events_of(client, task_id, "approval_requested")
+
+    assert asked["payload"]["tier"] == tier
+    assert events_of(client, task_id, "auto_approved") == []
+    assert events_of(client, task_id, "step_started") == []
+
+
+def test_a_configured_override_makes_a_read_ask(db_path, tmp_path):
+    app = create_app(
+        config=JarvisConfig(
+            memory=MemoryConfig(database_path=db_path),
+            approvals=ApprovalsConfig(tiers={"echo": "always_ask"}),
+        ),
+        secret_manager=SecretManager({"JARVIS_API_TOKEN": "test-token"}, use_keyring=False),
+        event_bus=EventBus(),
+        database_path=db_path,
+    )
+    app.state.task_queue._tool_executor._registry.register(EchoTool())
+    script(app, tool_reply(("echo", {"text": "hi"}, "call_1")))
+    with TestClient(app) as client:
+        client.headers["Authorization"] = "Bearer test-token"
+        project_id = client.post("/v1/projects", json={"name": "override"}).json()["id"]
+        client.post("/v1/projects/current", json={"id": project_id})
+        task_id = submit(client, "Echo")
+
+        task = wait_for(client, task_id, waiting_step)
+
+    assert task["status"] == "paused"
+    assert task["steps"][0]["risk_level"] == "low"
+
+
+def test_an_override_naming_no_registered_tool_is_logged(db_path, caplog):
+    create_app(
+        config=JarvisConfig(
+            memory=MemoryConfig(database_path=db_path),
+            approvals=ApprovalsConfig(tiers={"generic_command": "always_ask", "git": "batch"}),
+        ),
+        secret_manager=SecretManager({"JARVIS_API_TOKEN": "test-token"}, use_keyring=False),
+        event_bus=EventBus(),
+        database_path=db_path,
+    )
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("generic_command" in w and "no effect" in w for w in warnings), warnings
+    assert not any("'git'" in w for w in warnings)

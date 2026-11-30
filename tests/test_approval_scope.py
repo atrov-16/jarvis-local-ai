@@ -194,5 +194,5 @@ def test_a_network_or_device_path_is_outside_without_being_touched(workspace, pa
     def forbidden(*args, **kwargs):
         raise AssertionError("a network or device path must not be resolved")
 
-    monkeypatch.setattr("jarvis.approvals.scope.resolve_in_workspace", forbidden)
+    monkeypatch.setattr("jarvis.approvals.scope.authorize_path", forbidden)
     assert outside(ReadFileTool(), workspace, path=path) is True
