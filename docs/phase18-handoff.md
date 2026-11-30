@@ -1,50 +1,77 @@
 # Phase 18 handoff (approval tiers)
 
-Branch `phase18/approval-tiers`, draft PR #2 to `main`. Decisions and slices: the Phase 18 prompt
-(grill session, settled; do not reopen) and `docs/gui-and-agent-loop-plan.md`.
+Branch `phase18/approval-tiers`, draft PR #2 to `main`. The settled decisions (do not reopen) and
+the slice list are in the Phase 18 section of `docs/gui-and-agent-loop-plan.md`.
 
 ## Done and pushed
 
-- Slice 0 `16f99bd`: `CLAUDE.md` says Phase 17 is merged at `7829f08`, Phase 18 in progress.
-- Slice 1 `2e9ae51`: a call that never runs (bad arguments, over the per-turn limit, denied) inserts a
-  `step_failed` event, which the relay publishes as `task.tool_call_completed` with
-  `success=False`. Code: `AgentLoop._store_tool_calls` (`jarvis/tasks/agent_loop.py`) and `decide_step`
-  (`jarvis/tasks/decisions.py`). Tests: end of the "Bus events" section of
-  `tests/test_task_stream_api.py`. Review item 6 is marked fixed in `docs/phase17-review.md`.
-- State at `2e9ae51`: Windows suite 827 passed, 37 skipped; ruff 230 and mypy 106 (equal to
-  `.github/static-analysis-baseline.json`).
+| Slice | Commit | What |
+|---|---|---|
+| 0 | `16f99bd` | `CLAUDE.md` status |
+| 1 | `2e9ae51` | a call that never runs emits `step_failed` |
+| decisions | `2b68db5` | decisions 1-8 written into the plan doc |
+| 2 | `c94ae76` | `jarvis/approvals/scope.py`; tools declare `path_arguments` (undeclared = outside) |
+| 3 | `285c92b` | `jarvis/approvals/tiers.py` (`TierPolicy`), `Tier`, `[approvals.tiers]`, `auto_approved` event, `tier` on `approval_requested` |
+| extra | `7d98be3` | git tool hardening (not in the slice list, see below) |
+| fix | `537ea4c` | null byte in a path refused (CI failed on Windows with Python 3.13 at `7d98be3`) |
 
-## Next: slice 2 (path resolution), then 3 to 6 as in the prompt
+Local state at `537ea4c`: Windows suite 952 passed, 40 skipped on both Python 3.12 and 3.13;
+ruff 227 and mypy 105 (baseline file lowered to match). At `7d98be3` the macOS CI jobs passed on
+both Pythons. Check CI on the branch head before starting.
 
-Starting points, found while reading the code:
+**`7d98be3` was outside the slice list.** An adversarial pass over slices 2-3 showed that the
+automatic `git` tool could run repository-supplied programs and print `.env` or files outside the
+workspace. Those weaknesses predate Phase 18, but they broke the "never Auto" guarantee, so they
+were fixed. `safe.bareRepository` needs git 2.38 or newer.
 
-- The approval queue is `jarvis/tasks/queue.py` (there is no `jarvis/approvals/queue.py`);
-  `jarvis/approvals/` holds `broker.py`. `tiers.py` goes in `jarvis/approvals/`.
-- `is_outside = False` is hardcoded in `queue.py`; slice 2 replaces it.
-- A task's steps run through `TaskQueue._execute_step`; the loop is `AgentLoop`
-  (`self._agent_loop` on the queue). `app.state.task_queue._tool_executor._registry` is where tests
-  register dummy tools (`tests/_agent_helpers.py`: `ScriptedModel`, `EchoTool`, `WriteTool`).
-- `tests/test_task_stream_api.py` has the `client`, `app`, `tools`, `published` fixtures and the
-  `script`, `wait_for`, `waiting_step` helpers; reuse them for API-level tests.
-- Event types the relay forwards: `BUS_EVENT_FOR` in `jarvis/tasks/event_relay.py`. A new Auto audit
-  event (decision 7) is stored in `task_events` and relayed only if added there.
+## Next: slice 4 (batching), then 5 and 6
 
-## Environment gotchas
+Design worked out for slice 4, not yet written:
 
-- `gh` is not on the Git Bash PATH. Use `C:\Program Files\GitHub CLI\gh.exe` from PowerShell; pass
-  `--json` and parse with `ConvertFrom-Json` (`--jq` strings break in PowerShell quoting).
-- ECC's GateGuard hook blocks the first Bash/Edit/Write of a session and the first edit of each file
-  until you state the facts it asks for (call sites, existing tests, the user's instruction
-  verbatim). Do a Grep for the call sites first. A blocked Edit in a parallel batch can leave a file
-  half-edited: re-read before building on it.
-- mypy does not narrow a variable asserted in one branch and used after the `if`; declare it
-  `X | None = None` before the branch and assert where it is used.
-- Do not start a long pytest and `sleep`-poll it; run it in the foreground (the full suite takes
-  about 4 minutes) or use an `until` loop.
-- `docs/next-session-prompt.md` and `.claude/` are untracked on purpose; leave them out of commits.
+- Today the loop pauses on the first call that needs asking (`TaskQueue._execute_step`). When that
+  call is Batch, also create requests for the turn's other pending Batch calls (the `pending`
+  steps after it), at most 5 in all. Always-ask calls wait until the loop reaches them.
+- No migration: read a request's tier from its `approval_requested` event payload
+  (`correlation_id` = request id). Missing, or any value other than `batch`, means not batchable.
+- `jarvis/tasks/decisions.py`: split `decide_step` into "apply one decision" and "queue the task".
+  Queue it only when no step of the task is still `waiting_for_approval`.
+- API: approve or deny with an explicit list of step ids, atomic, refused if any is not a waiting
+  Batch step. No "whatever is pending now": that could approve calls the user never saw.
+- `/v1/approvals/bulk` can approve several Always-ask requests at once today. That has to be
+  refused.
+- A config override of `batch` on a read-only tool is accepted (stricter than Auto), so a batch
+  may hold it.
+
+Slice 5: two `write_file` calls on one file in a batch will make the second refuse on the hash
+check. That is the intended behaviour of decision 6.
+
+## Open, to put in `docs/phase18-review.md`
+
+- Low, predates Phase 18: `get_task_status` with another task's id returns that task's step
+  outputs, even from another project, without asking.
+- Friction, by decision 5: a call with invalid arguments counts as unresolvable, so the user is
+  asked about a call that will then fail validation.
 
 ## Still to do after slice 6
 
-QA on a scratch database, full suite and baselines, `docs/mac-test-checklist.md` entries for any
-macos/posix tests, `supermatt:pr` body then `gh pr ready` (do not merge), one
-`supermatt:code-review` since `7829f08` into `docs/phase18-review.md`.
+- `supermatt:qa` on a scratch database (`JARVIS_DATABASE_PATH`) with a scripted model; stop any
+  daemon it starts.
+- `docs/mac-test-checklist.md`: add `test_a_symlink_is_judged_by_where_it_points`
+  (`tests/test_approval_scope.py`, posix). `tests/test_git_hardening.py` runs on every platform.
+- `supermatt:pr` body, `gh pr ready` (do not merge).
+- One `supermatt:code-review` since `7829f08` into `docs/phase18-review.md`; fix only clear
+  security or correctness bugs.
+
+## Environment gotchas
+
+- `gh` is not on the Git Bash PATH: use `C:\Program Files\GitHub CLI\gh.exe` from PowerShell.
+- ECC's GateGuard hook blocks the first edit of each file until the asked facts are stated, and a
+  search sent in the same batch does not count. A parallel batch can be left half applied: check
+  before running tests.
+- context-mode tools can be refused by the auto-mode check unless `cwd` is passed explicitly.
+- Static baselines: `uv run python .github/scripts/static_baseline.py ruff` (and `mypy`).
+- The full suite takes about 4.5 minutes; run it in the foreground with a 10 minute timeout.
+- Local Python is 3.12; CI also runs 3.13. To run 3.13 without touching `.venv`, set
+  `UV_PROJECT_ENVIRONMENT` to a scratch directory and use `uv run --python 3.13 pytest`.
+- Test dummy tools must set `path_arguments = ()` or their calls will ask for approval.
+- `docs/next-session-prompt.md` and `.claude/` are untracked on purpose.
