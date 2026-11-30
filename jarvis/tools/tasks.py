@@ -16,6 +16,8 @@ class GetTaskStatusInput(BaseModel):
 class GetTaskStatusTool(BaseTool):
     """Tool for checking task progress."""
 
+    path_arguments = ()
+
     def __init__(self) -> None:
         super().__init__(
             name="get_task_status",

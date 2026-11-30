@@ -48,6 +48,9 @@ def resolve_in_workspace(path_str: str, workspaces: list[dict[str, Any]]) -> Aut
 
     Raises PermissionError if it does not land inside any enabled workspace.
     """
+    if "\0" in path_str:
+        # No file has such a name, but Python 3.13 on Windows resolves it all the same.
+        raise ValueError("A path cannot contain a null byte.")
     target = Path(path_str).expanduser()
     for root in workspace_roots(workspaces):
         candidate = target.resolve() if target.is_absolute() else (root / target).resolve()

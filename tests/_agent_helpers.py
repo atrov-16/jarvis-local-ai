@@ -91,6 +91,8 @@ class TextInput(BaseModel):
 class EchoTool(BaseTool):
     """Read-only; no approval. Returns what it was given."""
 
+    path_arguments = ()
+
     def __init__(self, name: str = "echo") -> None:
         super().__init__(name, "Echo the text back.", ToolCategory.READ_ONLY)
         self.calls: list[dict[str, Any]] = []
@@ -105,6 +107,8 @@ class EchoTool(BaseTool):
 
 class WriteTool(BaseTool):
     """Mutating, so every call needs approval."""
+
+    path_arguments = ()
 
     def __init__(self, name: str = "write") -> None:
         super().__init__(name, "Change something.", ToolCategory.MUTATING)
@@ -121,6 +125,8 @@ class WriteTool(BaseTool):
 class FailingTool(BaseTool):
     """Read-only; always reports failure."""
 
+    path_arguments = ()
+
     def __init__(self, name: str = "broken") -> None:
         super().__init__(name, "Always fails.", ToolCategory.READ_ONLY)
 
@@ -133,6 +139,8 @@ class FailingTool(BaseTool):
 
 class SlowTool(BaseTool):
     """Read-only; waits until released, so a test can act while a step is running."""
+
+    path_arguments = ()
 
     def __init__(self, name: str = "slow") -> None:
         super().__init__(name, "Waits.", ToolCategory.READ_ONLY)

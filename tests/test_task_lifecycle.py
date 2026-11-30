@@ -38,6 +38,8 @@ class EmptyInput(BaseModel):
 class ScriptedTool(BaseTool):
     """Tool whose behaviour is supplied by the test; records every execution."""
 
+    path_arguments = ()
+
     def __init__(
         self,
         name: str,

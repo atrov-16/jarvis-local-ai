@@ -22,10 +22,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from jarvis.approvals.broker import ApprovalBroker
-from jarvis.approvals.models import ApprovalActionType, ProposedAction, RiskLevel
+from jarvis.approvals.models import ApprovalActionType, ProposedAction, Tier
+from jarvis.approvals.tiers import TierPolicy
 from jarvis.core.event_bus import EventBus
 from jarvis.memory.store import MemoryStore
 from jarvis.models.router import ModelRouter
@@ -60,11 +62,17 @@ class TaskQueue:
         *,
         max_turns: int = DEFAULT_MAX_TURNS,
         max_tool_calls_per_turn: int = DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+        tier_overrides: Mapping[str, Tier] | None = None,
     ) -> None:
         self._uow = uow
         self._event_bus = event_bus
         self._tool_executor = tool_executor
         self._approval_broker = approval_broker
+        self._tier_policy = TierPolicy(approval_broker, tier_overrides)
+        known = {tool.name for tool in tool_executor._registry.list_tools()}
+        for name in sorted(set(tier_overrides or {}) - known):
+            # A typo would otherwise look like a stricter setting that is silently missing.
+            LOG.warning("approvals.tiers names an unknown tool %r; it has no effect.", name)
         self._worker_task: asyncio.Task[None] | None = None
         self._event_listener_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -199,7 +207,6 @@ class TaskQueue:
             # Get tool info
             try:
                 tool = self._tool_executor._registry.get(tool_name)
-                tool_category = tool.category
             except KeyError:
                 error = f"Tool not found: {tool_name}"
                 await self._record_step_failure(unit, task_id, current_step, error)
@@ -215,16 +222,25 @@ class TaskQueue:
                 context_id=project_id,
             )
 
-            # Simple workspace check for now
-            is_outside = False # Placeholder for path-level checks
-            risk_level = await self._approval_broker.get_risk_level(proposed_action, tool_category, is_outside)
+            # The same workspaces judge the call here and confine the tool when it runs.
+            workspaces = (
+                await unit.repositories.projects.list_workspaces(project_id) if project_id else []
+            )
+            assessment = await self._tier_policy.assess(proposed_action, tool, workspaces)
+            risk_level = assessment.risk_level
 
-            needs_approval = (risk_level != RiskLevel.LOW) or bool(current_step["requires_approval"])
+            approvals = unit.repositories.approvals
+            approval_req = await approvals.get_latest_for_step(task_id, step_id, "tool")
+            # A step that was ever asked about stays on the approval path, even if it would
+            # now be automatic: what the user approved is what gets verified and consumed.
+            needs_approval = (
+                assessment.tier is not Tier.AUTO
+                or bool(current_step["requires_approval"])
+                or approval_req is not None
+            )
 
             approval_request_id = None
             if needs_approval:
-                approvals = unit.repositories.approvals
-                approval_req = await approvals.get_latest_for_step(task_id, step_id, "tool")
                 consumed = bool(
                     approval_req
                     and approval_req["status"] == "approved"
@@ -255,6 +271,12 @@ class TaskQueue:
                         payload={
                             "status": "waiting_for_approval",
                             "risk_level": risk_level.value,
+                            # An automatic call that still has to be asked is asked alone.
+                            "tier": (
+                                Tier.ALWAYS_ASK
+                                if assessment.tier is Tier.AUTO
+                                else assessment.tier
+                            ).value,
                             "approval_id": correlation_id,
                             "tool_call_id": current_step["tool_call_id"],
                             "tool_name": tool_name,
@@ -285,6 +307,19 @@ class TaskQueue:
             ):
                 LOG.info(f"Task {task_id} stopped running; not starting step {step_id}.")
                 return StepOutcome.STOPPED
+            if not needs_approval:
+                # Nobody is asked about this call, so the log records why.
+                await unit.repositories.tasks.insert_event(
+                    task_id=task_id,
+                    step_id=step_id,
+                    event_type="auto_approved",
+                    message=f"Ran without asking: {step['title']}",
+                    payload={
+                        "tier": assessment.tier.value,
+                        "risk_level": risk_level.value,
+                        **_call_identity(current_step),
+                    },
+                )
             # The step_started event carries the approval id; it is written in this same
             # transaction and marks the approval as consumed.
             await unit.repositories.tasks.update_step(
@@ -302,19 +337,13 @@ class TaskQueue:
             )
 
         # 3. Context Preparation
-        async with self._uow.begin() as unit:
-            assert unit.repositories is not None
-            workspaces = []
-            if project_id:
-                workspaces = await unit.repositories.projects.list_workspaces(project_id)
-
-            context = {
-                "uow": self._uow,
-                "project_id": project_id,
-                "task_id": task_id,
-                "current_task_id": task_id,
-                "workspaces": workspaces
-            }
+        context: dict[str, Any] = {
+            "uow": self._uow,
+            "project_id": project_id,
+            "task_id": task_id,
+            "current_task_id": task_id,
+            "workspaces": workspaces,
+        }
 
         # 4. Actual Execution
         result = await self._tool_executor.execute_step(

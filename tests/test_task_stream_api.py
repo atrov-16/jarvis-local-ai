@@ -14,9 +14,10 @@ from _agent_helpers import EchoTool, ScriptedModel, WriteTool, text_reply, tool_
 from fastapi.testclient import TestClient
 
 from jarvis.api.http import create_app
-from jarvis.config.models import JarvisConfig, MemoryConfig
+from jarvis.config.models import ApprovalsConfig, JarvisConfig, MemoryConfig
 from jarvis.config.secrets import SecretManager
 from jarvis.core.event_bus import EventBus
+from jarvis.models.schemas import ToolCall
 
 
 @pytest.fixture
@@ -235,6 +236,68 @@ def test_a_failed_call_is_published_as_a_completed_call_that_did_not_succeed(
     assert len(done) == 1 and done[0]["success"] is False and done[0]["error"]
 
 
+def proposed_and_done(published, task_id):
+    proposed = {
+        e["payload"]["tool_call_id"]
+        for e in published
+        if e["type"] == "task.tool_call_proposed" and e["payload"]["task_id"] == task_id
+    }
+    done = {
+        e["payload"]["tool_call_id"]: e["payload"]
+        for e in published
+        if e["type"] == "task.tool_call_completed" and e["payload"]["task_id"] == task_id
+    }
+    return proposed, done
+
+
+def test_a_call_with_bad_arguments_gets_a_terminal_event(client, app, tools, published):
+    bad = ToolCall(
+        id="call_bad",
+        name="echo",
+        arguments={},
+        error="The arguments were not valid JSON.",
+        raw_arguments="{oops",
+    )
+    script(app, tool_reply(bad), text_reply("I will fix the arguments."))
+    task_id = client.post("/v1/tasks", json={"user_request": "Try"}).json()["id"]
+    wait_for(client, task_id, lambda t: t["status"] == "completed")
+    time.sleep(0.3)
+
+    proposed, done = proposed_and_done(published, task_id)
+    assert proposed == {"call_bad"}
+    assert done["call_bad"]["success"] is False and done["call_bad"]["error"]
+
+
+def test_a_call_over_the_per_turn_limit_gets_a_terminal_event(client, app, tools, published):
+    limit = app.state.task_queue._agent_loop._max_tool_calls_per_turn
+    calls = [("echo", {"text": str(i)}, f"call_{i}") for i in range(limit + 1)]
+    script(app, tool_reply(*calls), text_reply("Done."))
+    task_id = client.post("/v1/tasks", json={"user_request": "Many"}).json()["id"]
+    wait_for(client, task_id, lambda t: t["status"] == "completed")
+    time.sleep(0.3)
+
+    proposed, done = proposed_and_done(published, task_id)
+    assert set(done) == proposed  # no call is left at "proposed"
+    assert done[f"call_{limit}"]["success"] is False
+    assert all(done[f"call_{i}"]["success"] is True for i in range(limit))
+
+
+def test_a_denied_call_gets_a_terminal_event(client, app, tools, published):
+    script(app, tool_reply(("write", {"text": "a"}, "call_1")), text_reply("Understood."))
+    task_id = client.post("/v1/tasks", json={"user_request": "Write a"}).json()["id"]
+    task = wait_for(client, task_id, waiting_step)
+    step_id = next(s["id"] for s in task["steps"] if s["status"] == "waiting_for_approval")
+    deny = client.post(f"/v1/tasks/{task_id}/steps/{step_id}/deny", json={"reason": "not now"})
+    assert deny.status_code == 200
+    wait_for(client, task_id, lambda t: t["status"] == "completed")
+    time.sleep(0.3)
+
+    proposed, done = proposed_and_done(published, task_id)
+    assert proposed == {"call_1"}
+    assert done["call_1"]["success"] is False
+    assert "denied" in done["call_1"]["error"]
+
+
 # --- Catch-up: GET /v1/tasks/{id}/events?since= -------------------------------------------------
 
 
@@ -296,3 +359,148 @@ def test_task_detail_events_carry_the_same_seq(client, app, tools):
 
     detail = [e["seq"] for e in task["events"]]
     assert detail == [e["seq"] for e in client.get(f"/v1/tasks/{task_id}/events").json()]
+
+
+# --- Outside the workspace (Phase 18) -----------------------------------------------------------
+
+
+@pytest.fixture
+def workspace(client, tmp_path):
+    """A workspace linked to the current project, with a file next to it that is outside."""
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "notes.txt").write_text("inside")
+    (tmp_path / "secret.txt").write_text("outside")
+    project_id = client.get("/v1/projects/current").json()["id"]
+    created = client.post("/v1/workspaces", json={"name": "ws", "path": str(root)})
+    link = f"/v1/projects/{project_id}/workspaces/{created.json()['id']}"
+    assert client.post(link).status_code == 200
+    return root
+
+
+def submit(client, request="Read it") -> str:
+    return client.post("/v1/tasks", json={"user_request": request}).json()["id"]
+
+
+def test_a_read_inside_the_workspace_runs_without_asking(client, app, workspace):
+    script(app, tool_reply(("read_file", {"path": "notes.txt"}, "call_1")), text_reply("Done."))
+    task_id = submit(client)
+
+    task = wait_for(client, task_id, lambda t: t["status"] == "completed")
+
+    assert task["steps"][0]["status"] == "completed"
+    assert task["steps"][0]["risk_level"] is None
+    assert client.get("/v1/approvals").json() == []
+
+
+def test_a_read_outside_the_workspace_is_asked_about_first(client, app, workspace):
+    script(app, tool_reply(("read_file", {"path": "../secret.txt"}, "call_1")))
+    task_id = submit(client)
+
+    task = wait_for(client, task_id, waiting_step)
+
+    assert task["status"] == "paused"
+    assert task["steps"][0]["risk_level"] == "high"
+
+
+def test_approving_an_outside_read_does_not_let_it_leave_the_workspace(client, app, workspace):
+    script(app, tool_reply(("read_file", {"path": "../secret.txt"}, "call_1")), text_reply("No."))
+    task_id = submit(client)
+    step_id = wait_for(client, task_id, waiting_step)["steps"][0]["id"]
+
+    client.post(f"/v1/tasks/{task_id}/steps/{step_id}/approve", json={})
+    task = wait_for(client, task_id, lambda t: t["status"] == "completed")
+
+    assert task["steps"][0]["status"] == "failed"
+    assert "outside allowed workspaces" in task["steps"][0]["error"]
+
+
+# --- Approval tiers (Phase 18) ------------------------------------------------------------------
+
+
+def events_of(client, task_id, event_type) -> list[dict]:
+    events = client.get(f"/v1/tasks/{task_id}/events", params={"limit": 500}).json()
+    return [
+        {**e, "payload": json.loads(e["payload_json"] or "null")}
+        for e in events
+        if e["event_type"] == event_type
+    ]
+
+
+def test_an_automatic_call_is_audited_with_its_tier(client, app, workspace):
+    script(app, tool_reply(("read_file", {"path": "notes.txt"}, "call_1")), text_reply("Done."))
+    task_id = submit(client)
+    wait_for(client, task_id, lambda t: t["status"] == "completed")
+
+    [audit] = events_of(client, task_id, "auto_approved")
+    [started] = events_of(client, task_id, "step_started")
+
+    assert audit["payload"] == {
+        "tier": "auto",
+        "risk_level": "low",
+        "tool_call_id": "call_1",
+        "tool_name": "read_file",
+    }
+    assert audit["step_id"] == started["step_id"]
+    assert audit["seq"] < started["seq"]
+
+
+@pytest.mark.parametrize(
+    ("call", "tier"),
+    [
+        (("write_file", {"path": "new.txt", "content": "x"}), "batch"),
+        (("delete_file", {"path": "notes.txt"}), "always_ask"),
+        (("git", {"operation": "push"}), "always_ask"),
+        (("read_file", {"path": ".env"}), "always_ask"),
+    ],
+)
+def test_a_call_that_is_asked_about_says_its_tier(client, app, workspace, call, tier):
+    script(app, tool_reply((*call, "call_1")))
+    task_id = submit(client, "Do it")
+    wait_for(client, task_id, waiting_step)
+
+    [asked] = events_of(client, task_id, "approval_requested")
+
+    assert asked["payload"]["tier"] == tier
+    assert events_of(client, task_id, "auto_approved") == []
+    assert events_of(client, task_id, "step_started") == []
+
+
+def test_a_configured_override_makes_a_read_ask(db_path, tmp_path):
+    app = create_app(
+        config=JarvisConfig(
+            memory=MemoryConfig(database_path=db_path),
+            approvals=ApprovalsConfig(tiers={"echo": "always_ask"}),
+        ),
+        secret_manager=SecretManager({"JARVIS_API_TOKEN": "test-token"}, use_keyring=False),
+        event_bus=EventBus(),
+        database_path=db_path,
+    )
+    app.state.task_queue._tool_executor._registry.register(EchoTool())
+    script(app, tool_reply(("echo", {"text": "hi"}, "call_1")))
+    with TestClient(app) as client:
+        client.headers["Authorization"] = "Bearer test-token"
+        project_id = client.post("/v1/projects", json={"name": "override"}).json()["id"]
+        client.post("/v1/projects/current", json={"id": project_id})
+        task_id = submit(client, "Echo")
+
+        task = wait_for(client, task_id, waiting_step)
+
+    assert task["status"] == "paused"
+    assert task["steps"][0]["risk_level"] == "low"
+
+
+def test_an_override_naming_no_registered_tool_is_logged(db_path, caplog):
+    create_app(
+        config=JarvisConfig(
+            memory=MemoryConfig(database_path=db_path),
+            approvals=ApprovalsConfig(tiers={"generic_command": "always_ask", "git": "batch"}),
+        ),
+        secret_manager=SecretManager({"JARVIS_API_TOKEN": "test-token"}, use_keyring=False),
+        event_bus=EventBus(),
+        database_path=db_path,
+    )
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("generic_command" in w and "no effect" in w for w in warnings), warnings
+    assert not any("'git'" in w for w in warnings)

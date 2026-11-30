@@ -27,6 +27,8 @@ class PatchFileInput(BaseModel):
 class PatchFileTool(BaseTool):
     """Tool for surgical file patching."""
 
+    path_arguments = ("path",)
+
     def __init__(self) -> None:
         super().__init__(
             name="patch_file",
@@ -123,6 +125,8 @@ class ReadFileInput(BaseModel):
 class ReadFileTool(BaseTool):
     """Tool for reading file contents."""
 
+    path_arguments = ("path",)
+
     def __init__(self) -> None:
         super().__init__(
             name="read_file",
@@ -153,6 +157,8 @@ class ListDirectoryInput(BaseModel):
 
 class ListDirectoryTool(BaseTool):
     """Tool for listing directory contents."""
+
+    path_arguments = ("path",)
 
     def __init__(self) -> None:
         super().__init__(
@@ -196,6 +202,8 @@ class WriteFileInput(BaseModel):
 class WriteFileTool(BaseTool):
     """Tool for writing file contents."""
 
+    path_arguments = ("path",)
+
     def __init__(self) -> None:
         super().__init__(
             name="write_file",
@@ -227,6 +235,8 @@ class DeleteFileInput(BaseModel):
 
 class DeleteFileTool(BaseTool):
     """Tool for safe file deletion via soft-delete."""
+
+    path_arguments = ("path",)
 
     def __init__(self) -> None:
         super().__init__(
@@ -276,6 +286,8 @@ class RestoreFileInput(BaseModel):
 
 class RestoreFileTool(BaseTool):
     """Tool for restoring deleted files from trash."""
+
+    path_arguments = ("workspace_path",)
 
     def __init__(self) -> None:
         super().__init__(

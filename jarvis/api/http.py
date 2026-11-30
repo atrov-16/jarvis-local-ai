@@ -164,6 +164,7 @@ def create_app(
         approval_broker,
         max_turns=jarvis_config.tasks.max_turns,
         max_tool_calls_per_turn=jarvis_config.tasks.max_tool_calls_per_turn,
+        tier_overrides=jarvis_config.approvals.tiers,
     )
 
     @asynccontextmanager

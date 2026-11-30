@@ -32,6 +32,11 @@ class ToolResult:
 class BaseTool(ABC):
     """Abstract base class for all Jarvis tools."""
 
+    # The input fields that name filesystem paths, which decide whether a call is inside the
+    # workspace (`jarvis/approvals/scope.py`). `()` means the tool takes none. None means
+    # undeclared: its calls are treated as outside the workspace.
+    path_arguments: tuple[str, ...] | None = None
+
     def __init__(
         self,
         name: str,
