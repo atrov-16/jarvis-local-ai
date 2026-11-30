@@ -30,13 +30,13 @@ actions are *asked* and how they are *grouped*:
 
 | Tier | Examples | Behaviour |
 |---|---|---|
-| Auto | read file, list dir, search, grep inside the workspace | Runs, shows in the activity feed, no prompt |
-| Batch | write or patch files in the workspace, allowlisted commands | One card per turn listing every action with diffs: **Approve all** / review individually. Optional "allow edits for this task" |
-| Always ask | delete, anything outside the workspace, network, `git push`, high or critical risk | Its own card every time, never batched or remembered |
+| Auto | read-only tools inside the workspace (read file, list dir, search) | Runs, shows in the activity feed, no prompt |
+| Batch | `write_file` and `patch_file` inside the workspace | One card per turn listing every action with diffs: **Approve all** / review individually. Each call is still its own single-use approval; there is no standing grant |
+| Always ask | delete, system tools, `generic_command`, git writes and push, network, anything outside the workspace, other high or critical risk | Its own card every time, never batched or remembered |
 
-Protected paths (`.env`, `.git`, ...) are never auto-approved, in any tier. The tier mapping is
-config the user can tighten, with defaults that are safe. Every auto-run action is still recorded
-in the audit log.
+Protected paths (`.env`, `.git`, ...) are denied by path policy; no tier can allow them. The tier
+is derived in code, and config can only make it stricter. Every auto-run action is recorded in
+`task_events`.
 
 ## Phases
 
@@ -59,6 +59,38 @@ Numbering continues from the original build (phases 1–16).
   `/v1/approvals/bulk` and approval center are the starting point.
 - Include the diff or preview in the approval payload.
 - Regression tests: protected paths never auto-run, and Always-ask is never batched.
+
+Decisions (settled in a grill session, recorded 2026-11-30):
+
+1. No standing "allow edits" grant. "Approve all" decides each call as its own single-use
+   approval.
+2. A batch is the pending Batch calls of one model turn (at most 5). Some can be approved and
+   others denied; denied calls are reported to the model.
+3. Tiers:
+   - **Auto**: read-only tools inside the workspace.
+   - **Batch**: `write_file` and `patch_file` inside the workspace.
+   - **Always ask**: delete, system tools, `generic_command`, git writes and push, network,
+     anything outside the workspace, and anything HIGH or CRITICAL that isn't a plain write or
+     patch.
+4. The tier is derived in code from tool category, risk and path. Config can only make it
+   stricter. Protected paths stay denied by path policy and are never a tier.
+5. "Outside workspace" is computed from path arguments (replacing `is_outside = False` in
+   `jarvis/tasks/queue.py`). A path that can't be resolved means Always ask.
+6. The preview (arguments or diff) is snapshotted when the approval request is created, and the
+   approval is bound to it. `write_file` stores a hash of the file being overwritten and refuses
+   if the file changed.
+7. Auto calls are audited in `task_events` with the tier name. No new table.
+8. `jarvis task approve --all` prints every call's arguments or diff, then asks once.
+
+Slices (one commit each, test first):
+
+0. `CLAUDE.md` status update.
+1. A call that never runs emits a terminal `step_failed` event.
+2. Path resolution (decision 5).
+3. `jarvis/approvals/tiers.py`, wired into the task queue, with the Auto audit event.
+4. Batching: approve or deny a whole batch or a subset.
+5. Preview binding, with the `write_file` hash check.
+6. CLI `task approve --all`.
 
 **Phase 19: GUI v1**
 - **Chat:** type a request and see the answer.
@@ -107,5 +139,6 @@ Numbering continues from the original build (phases 1–16).
 ## Open questions for the user
 
 1. ~~Browser tab vs Tauri~~: Tauri (decided 2026-11-09).
-2. Should "allow edits for this task" exist, or should batch approval be once per turn?
+2. ~~"Allow edits for this task" vs once per turn~~: once per turn, no standing grant (decided,
+   see Phase 18).
 3. ~~Phase 16 wrap-up first, or the agent loop in parallel?~~: wrap-up first (done on Windows; macOS pending).
