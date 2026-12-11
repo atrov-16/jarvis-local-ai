@@ -99,7 +99,7 @@ async def test_bulk_approve_mixed(mock_uow, mock_broker, mock_store, monkeypatch
     decide.assert_awaited_once()
     args, kwargs = decide.await_args
     assert args[1] is mock_broker and args[2] == "a1"
-    assert kwargs == {"approve": True, "reason": None, "decided_by": "user"}
+    assert kwargs == {"approve": True, "reason": None, "decided_by": "user", "batch_only": True}
     mock_store.approve.assert_called_once_with("p1")
 
 

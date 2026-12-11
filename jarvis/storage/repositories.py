@@ -1184,6 +1184,26 @@ class ApprovalRepository:
         )
         return await cursor.fetchone() is not None
 
+    async def is_batchable(self, approval_id: str) -> bool:
+        """Whether the request was asked as part of a batch.
+
+        The tier is in the payload of the `approval_requested` events correlated with the
+        request. No such event, or any tier other than `batch`, means it was not.
+        """
+        cursor = await self._connection.execute(
+            "SELECT payload_json FROM task_events "
+            "WHERE event_type = 'approval_requested' AND correlation_id = ?",
+            (approval_id,),
+        )
+        tiers = []
+        for row in await cursor.fetchall():
+            try:
+                payload = json.loads(row["payload_json"] or "null")
+            except ValueError:
+                return False
+            tiers.append(payload.get("tier") if isinstance(payload, dict) else None)
+        return bool(tiers) and all(tier == "batch" for tier in tiers)
+
     async def cancel_pending_for_task(self, task_id: str, reason: str | None = None) -> int:
         cursor = await self._connection.execute(
             """

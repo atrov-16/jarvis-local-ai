@@ -234,6 +234,18 @@ class TaskDetailResponse(TaskResponse):
 class TaskDecisionRequest(BaseModel):
     reason: str | None = Field(None, description="Optional reason for the decision.")
 
+
+class BatchDecisionRequest(BaseModel):
+    """Decide several Batch calls of one task; every step is named explicitly."""
+
+    approve: list[str] = Field(default_factory=list, description="Step ids to approve.")
+    deny: list[str] = Field(default_factory=list, description="Step ids to deny.")
+    reason: str | None = Field(None, description="Optional reason, recorded on each decision.")
+
+
+class BatchDecisionResponse(BaseModel):
+    steps: list[TaskStepResponse]
+
 class UnifiedApprovalItem(BaseModel):
     id: str
     type: str  # "action", "memory", "consolidation"

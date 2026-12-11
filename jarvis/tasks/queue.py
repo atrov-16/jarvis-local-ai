@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from jarvis.approvals.broker import ApprovalBroker
-from jarvis.approvals.models import ApprovalActionType, ProposedAction, Tier
+from jarvis.approvals.models import ApprovalActionType, ProposedAction, RiskLevel, Tier
 from jarvis.approvals.tiers import TierPolicy
 from jarvis.core.event_bus import EventBus
 from jarvis.memory.store import MemoryStore
@@ -44,6 +44,8 @@ LOG = logging.getLogger(__name__)
 
 # States in which the worker may still be acting on a task.
 ACTIVE_STATUSES = ("queued", "planning", "running")
+# At most this many Batch calls of one turn are asked about together (decision 2).
+MAX_BATCH_SIZE = 5
 
 
 def _call_identity(step: dict[str, Any]) -> dict[str, object]:
@@ -202,7 +204,7 @@ class TaskQueue:
 
             task = await unit.repositories.tasks.get(task_id)
             assert task is not None
-            project_id = task["project_id"]
+            project_id = str(task["project_id"]) if task["project_id"] else None
 
             # Get tool info
             try:
@@ -213,14 +215,7 @@ class TaskQueue:
                 return StepOutcome.FAILED
 
             # Unified Risk Classification
-            proposed_action = ProposedAction(
-                action_type=ApprovalActionType.TOOL,
-                summary=f"Execute tool: {tool_name} ({step['title']})",
-                action_json=step["input_json"] or "{}",
-                task_id=task_id,
-                step_id=step_id,
-                context_id=project_id,
-            )
+            proposed_action = self._proposed_action(task_id, current_step, project_id)
 
             # The same workspaces judge the call here and confine the tool when it runs.
             workspaces = (
@@ -248,42 +243,22 @@ class TaskQueue:
                 )
 
                 if not approval_req or approval_req["status"] != "approved" or consumed:
-                    correlation_id = approval_req["id"] if approval_req else None
-                    if not approval_req or approval_req["status"] != "pending":
-                        # None yet, or the last one was denied/expired/cancelled or already
-                        # used for a previous attempt: this attempt needs fresh consent.
-                        proposed_action.risk_level = risk_level
-                        correlation_id = await self._approval_broker.create_request(
-                            proposed_action, unit=unit
-                        )
-
-                    message = (
-                        f"Step '{step['title']}' requires approval (Risk: {risk_level.value})."
+                    asked_tier = (
+                        # An automatic call that still has to be asked is asked alone.
+                        Tier.ALWAYS_ASK if assessment.tier is Tier.AUTO else assessment.tier
                     )
-                    if consumed:
-                        message += " The previous approval was already used by an earlier attempt."
-                    await unit.repositories.tasks.update_step(step_id, status="waiting_for_approval")
-                    await unit.repositories.tasks.insert_event(
-                        task_id=task_id,
-                        step_id=step_id,
-                        event_type="approval_requested",
-                        message=message,
-                        payload={
-                            "status": "waiting_for_approval",
-                            "risk_level": risk_level.value,
-                            # An automatic call that still has to be asked is asked alone.
-                            "tier": (
-                                Tier.ALWAYS_ASK
-                                if assessment.tier is Tier.AUTO
-                                else assessment.tier
-                            ).value,
-                            "approval_id": correlation_id,
-                            "tool_call_id": current_step["tool_call_id"],
-                            "tool_name": tool_name,
-                        },
-                        severity="warning",
-                        correlation_id=correlation_id,
+                    await self._ask(
+                        unit,
+                        task_id,
+                        current_step,
+                        proposed_action,
+                        risk_level,
+                        asked_tier,
+                        approval_req,
+                        consumed=consumed,
                     )
+                    if asked_tier is Tier.BATCH:
+                        await self._ask_rest_of_batch(unit, task_id, workspaces)
                     # Halt task execution
                     if await unit.repositories.tasks.transition(
                         task_id, "paused", from_statuses=("running",)
@@ -385,6 +360,102 @@ class TaskQueue:
                 timeout=result.timeout_occurred,
             )
             return StepOutcome.FAILED
+
+    async def _ask(
+        self,
+        unit: UnitOfWorkScope,
+        task_id: str,
+        step: dict[str, Any],
+        proposed_action: ProposedAction,
+        risk_level: RiskLevel,
+        tier: Tier,
+        approval_req: dict[str, Any] | None,
+        *,
+        consumed: bool = False,
+    ) -> None:
+        """Put `step` in front of the user: a fresh request unless one is still pending."""
+        assert unit.repositories is not None
+        correlation_id = approval_req["id"] if approval_req else None
+        if not approval_req or approval_req["status"] != "pending":
+            # None yet, or the last one was denied/expired/cancelled or already used for a
+            # previous attempt: this attempt needs fresh consent.
+            proposed_action.risk_level = risk_level
+            correlation_id = await self._approval_broker.create_request(proposed_action, unit=unit)
+
+        message = f"Step '{step['title']}' requires approval (Risk: {risk_level.value})."
+        if consumed:
+            message += " The previous approval was already used by an earlier attempt."
+        await unit.repositories.tasks.update_step(step["id"], status="waiting_for_approval")
+        await unit.repositories.tasks.insert_event(
+            task_id=task_id,
+            step_id=step["id"],
+            event_type="approval_requested",
+            message=message,
+            payload={
+                "status": "waiting_for_approval",
+                "risk_level": risk_level.value,
+                # Read back when the user decides a batch: only `batch` can be batched.
+                "tier": tier.value,
+                "approval_id": correlation_id,
+                "tool_call_id": step["tool_call_id"],
+                "tool_name": step["tool_name"],
+            },
+            severity="warning",
+            correlation_id=correlation_id,
+        )
+
+    async def _ask_rest_of_batch(
+        self,
+        unit: UnitOfWorkScope,
+        task_id: str,
+        workspaces: list[dict[str, Any]],
+    ) -> None:
+        """Ask about the other pending Batch calls of the turn, with the one just asked about.
+
+        Every step of an earlier turn has finished before the model is asked again, and a step
+        stays pending until it is asked about or run, so the pending steps are the rest of the
+        turn. Always-ask calls are left alone:
+        each is asked on its own when the loop reaches it.
+        """
+        assert unit.repositories is not None
+        tasks = unit.repositories.tasks
+        task = await tasks.get(task_id)
+        assert task is not None
+        project_id = str(task["project_id"]) if task["project_id"] else None
+        room = MAX_BATCH_SIZE - 1
+        for row in await tasks.list_steps(task_id):
+            step: dict[str, Any] = dict(row)
+            if room <= 0:
+                break
+            if step["status"] != "pending":
+                continue
+            try:
+                tool = self._tool_executor._registry.get(step["tool_name"])
+            except KeyError:
+                continue  # Fails when the loop reaches it.
+            if step["requires_approval"]:
+                continue  # Asked alone (see `_execute_step`).
+            action = self._proposed_action(task_id, step, project_id)
+            assessment = await self._tier_policy.assess(action, tool, workspaces)
+            if assessment.tier is not Tier.BATCH:
+                continue
+            await self._ask(
+                unit, task_id, step, action, assessment.risk_level, Tier.BATCH, None
+            )
+            room -= 1
+
+    @staticmethod
+    def _proposed_action(
+        task_id: str, step: dict[str, Any], project_id: str | None
+    ) -> ProposedAction:
+        return ProposedAction(
+            action_type=ApprovalActionType.TOOL,
+            summary=f"Execute tool: {step['tool_name']} ({step['title']})",
+            action_json=step["input_json"] or "{}",
+            task_id=task_id,
+            step_id=step["id"],
+            context_id=project_id,
+        )
 
     async def _record_step_failure(
         self,

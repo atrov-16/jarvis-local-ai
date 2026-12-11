@@ -101,6 +101,8 @@ class ApprovalCenterService:
                                 approve=request.action == "approve",
                                 reason=request.reason,
                                 decided_by=user_id,
+                                # Approving several at once is batching: Batch calls only.
+                                batch_only=True,
                             )
                     except DecisionError as e:
                         return {"id": item.id, "success": False, "error": e.detail}

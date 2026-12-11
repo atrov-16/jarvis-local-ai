@@ -34,6 +34,8 @@ from jarvis.api.schemas import (
     StatusResponse,
     TaskCreate,
     TaskDecisionRequest,
+    BatchDecisionRequest,
+    BatchDecisionResponse,
     TaskDetailResponse,
     TaskEventResponse,
     TaskResponse,
@@ -75,7 +77,7 @@ from jarvis.storage.migrations import run_migrations
 from jarvis.storage.unit_of_work import UnitOfWork
 from jarvis.tasks.command_runner import CommandRunner
 from jarvis.tasks.agent_loop import title_from_request
-from jarvis.tasks.decisions import DecisionError, decide_approval, decide_step
+from jarvis.tasks.decisions import DecisionError, decide_approval, decide_batch, decide_step
 from jarvis.tasks.event_relay import make_commit_hook
 from jarvis.tasks.queue import TaskQueue
 from jarvis.tools.build_runner import BuildTool
@@ -702,6 +704,36 @@ def create_app(
         """Deny a paused task step. The call is not run; the task goes back in the queue and the
         agent loop tells the model the user denied it, so the model can adapt."""
         return await _decide_step_route(task_id, step_id, data, approve=False)
+
+    @app.post("/v1/tasks/{task_id}/steps/batch", response_model=BatchDecisionResponse)
+    async def decide_task_batch(
+        task_id: str,
+        data: BatchDecisionRequest,
+        _: None = Depends(require_api_token),
+    ) -> BatchDecisionResponse:
+        """Approve and deny Batch calls of a paused task in one go, all or nothing. Every step is
+        named; Always-ask calls are refused here and must be decided on their own."""
+        try:
+            async with uow.begin() as unit:
+                steps = await decide_batch(
+                    unit,
+                    approval_broker,
+                    task_id=task_id,
+                    approve=data.approve,
+                    deny=data.deny,
+                    reason=data.reason,
+                )
+                assert unit.repositories is not None
+                risks = await unit.repositories.approvals.risk_levels_by_step(task_id)
+        except DecisionError as e:
+            # Raised inside the transaction, so nothing of the batch was kept.
+            raise HTTPException(status_code=e.status_code, detail=e.detail) from None
+        return BatchDecisionResponse(
+            steps=[
+                TaskStepResponse.model_validate({**s, "risk_level": risks.get(s["id"])})
+                for s in steps
+            ]
+        )
 
     @app.post("/v1/tasks/{task_id}/cancel")
     async def cancel_task(task_id: str, _: None = Depends(require_api_token)) -> JSONResponse:
