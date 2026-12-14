@@ -171,6 +171,9 @@ class TaskStepResponse(BaseModel):
     # What the user is shown for the call's latest approval request, snapshotted when it was
     # created (for write_file: the overwritten file's sha256 and a diff). None if there is none.
     preview: dict[str, Any] | None = None
+    # The approval tier the call was asked in ("batch", "always_ask"); None if never asked.
+    # Only "batch" calls can be decided together.
+    tier: str | None = None
     attempt_count: int
     output_json: str | None = None
     error: str | None = None

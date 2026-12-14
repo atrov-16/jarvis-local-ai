@@ -1204,11 +1204,8 @@ class ApprovalRepository:
             tiers.append(payload.get("tier") if isinstance(payload, dict) else None)
         return bool(tiers) and all(tier == "batch" for tier in tiers)
 
-    async def preview_for(self, approval_id: str) -> dict[str, Any] | None:
-        """The preview snapshotted when the request was created (Phase 18, decision 6).
-
-        It is in the payload of the request's first `approval_requested` event; later events
-        for the same request repeat it. None if the request has no snapshot."""
+    async def _first_requested_payload(self, approval_id: str) -> dict[str, Any]:
+        """The payload of the request's first `approval_requested` event ({} if none)."""
         cursor = await self._connection.execute(
             "SELECT payload_json FROM task_events "
             "WHERE event_type = 'approval_requested' AND correlation_id = ? "
@@ -1217,16 +1214,24 @@ class ApprovalRepository:
         )
         row = await cursor.fetchone()
         if row is None:
-            return None
+            return {}
         try:
             payload = json.loads(row["payload_json"] or "null")
         except ValueError:
-            return None
-        preview = payload.get("preview") if isinstance(payload, dict) else None
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    async def preview_for(self, approval_id: str) -> dict[str, Any] | None:
+        """The preview snapshotted when the request was created (Phase 18, decision 6).
+
+        It is in the payload of the request's first `approval_requested` event; later events
+        for the same request repeat it. None if the request has no snapshot."""
+        preview = (await self._first_requested_payload(approval_id)).get("preview")
         return preview if isinstance(preview, dict) else None
 
-    async def previews_by_step(self, task_id: str) -> dict[str, dict[str, Any]]:
-        """The snapshot of the latest tool approval request of each step that has one."""
+    async def asked_by_step(self, task_id: str) -> dict[str, dict[str, Any]]:
+        """For each step of the task that was asked about: the `tier` it was asked in and its
+        `preview` snapshot (either may be None), from its latest tool approval request."""
         cursor = await self._connection.execute(
             """
             SELECT step_id, id FROM approval_requests
@@ -1235,13 +1240,18 @@ class ApprovalRepository:
             """,
             (task_id,),
         )
+        # Ascending, so the latest request of a step overwrites the earlier ones.
         latest = {str(row["step_id"]): str(row["id"]) for row in await cursor.fetchall()}
-        previews = {}
+        asked: dict[str, dict[str, Any]] = {}
         for step_id, approval_id in latest.items():
-            preview = await self.preview_for(approval_id)
-            if preview is not None:
-                previews[step_id] = preview
-        return previews
+            payload = await self._first_requested_payload(approval_id)
+            tier = payload.get("tier")
+            preview = payload.get("preview")
+            asked[step_id] = {
+                "tier": tier if isinstance(tier, str) else None,
+                "preview": preview if isinstance(preview, dict) else None,
+            }
+        return asked
 
     async def cancel_pending_for_task(self, task_id: str, reason: str | None = None) -> int:
         cursor = await self._connection.execute(

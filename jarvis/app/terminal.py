@@ -568,6 +568,39 @@ def _waiting_call(steps: object, step_id: str) -> dict | None:
     return step if step is not None and step.get("status") == "waiting_for_approval" else None
 
 
+def _approve_all(client: httpx.Client, task_id: str, task_steps: list[dict]) -> None:
+    """Show every call the task is waiting on, ask once, then approve exactly those calls.
+
+    Only calls asked in the Batch tier can be approved together. If any waiting call is not,
+    nothing is approved: an Always-ask call is decided on its own (decision 8)."""
+    waiting = [s for s in task_steps if s.get("status") == "waiting_for_approval"]
+    if not waiting:
+        console.print("[red]Error:[/red] This task is not waiting for approval of a tool call.")
+        raise typer.Exit(1)
+    console.print(Text(f"{len(waiting)} call(s) waiting:", style="bold"))
+    for number, s in enumerate(waiting, start=1):
+        console.print(Text(f"[{number}/{len(waiting)}] step {str(s['id'])[:8]}", style="bold"))
+        _print_call(s)
+    alone = [s for s in waiting if s.get("tier") != "batch"]
+    if alone:
+        console.print(
+            "[red]Error:[/red] "
+            + ", ".join(str(s["id"])[:8] for s in alone)
+            + " must be decided on its own (Always ask). Nothing was approved; use "
+            + f"`jarvis task approve {task_id[:8]} --step <id>`."
+        )
+        raise typer.Exit(1)
+    if not typer.confirm(f"Approve all {len(waiting)} call(s) shown above?", default=False):
+        console.print("Nothing was approved.")
+        return
+    resp = client.post(
+        f"/v1/tasks/{task_id}/steps/batch",
+        json={"approve": [str(s["id"]) for s in waiting], "deny": []},
+    )
+    resp.raise_for_status()
+    console.print(f"[green]Approved {len(waiting)} call(s).[/green]")
+
+
 @task_app.command("submit")
 def task_submit(
     request: str,
@@ -753,9 +786,15 @@ def task_show(
 def task_approve(
     task_id: str,
     step: str | None = typer.Option(None, "--step", "-s", help="Approve a specific step (tool approval)."),
+    approve_all: bool = typer.Option(
+        False, "--all", "-a", help="Show every waiting call, then approve them all with one yes."
+    ),
     config: Path | None = typer.Option(None, "--config", "-c"),
 ) -> None:
-    """Approve the tool call a paused task is waiting on."""
+    """Approve the tool call a paused task is waiting on (or, with --all, every waiting one)."""
+    if approve_all and step:
+        console.print("[red]Error:[/red] --all approves every waiting call; leave out --step.")
+        raise typer.Exit(1)
     with _get_api_client(config) as client:
         try:
             if len(task_id) < 36:
@@ -769,6 +808,10 @@ def task_approve(
             resp_s = client.get(f"/v1/tasks/{task_id}")
             resp_s.raise_for_status()
             task_steps = resp_s.json().get("steps", [])
+
+            if approve_all:
+                _approve_all(client, task_id, task_steps)
+                return
 
             if not step:
                 # Tasks have no plan to approve: the only thing to approve is a tool call

@@ -354,3 +354,29 @@ def test_bulk_cannot_approve_a_request_with_no_tier(client, app):
 
     assert bulk(client, "approve", approval_id).json()["summary"]["success"] == 0
     assert client.get(f"/v1/approvals/{approval_id}").json()["status"] == "pending"
+
+
+def test_each_waiting_step_reports_the_tier_it_was_asked_in(app, client, workspace):
+    """Clients (e.g. `jarvis task approve --all`) need to know which calls may be batched."""
+    script(
+        app,
+        tool_reply(
+            ("command", {"binary": "ls", "args": []}, "call_cmd"),
+        ),
+        text_reply("done"),
+    )
+    task_id = submit(client)
+    task = wait_for(client, task_id, paused)
+    [cmd] = [s for s in task["steps"] if s["status"] == "waiting_for_approval"]
+    assert cmd["tier"] == "always_ask"
+
+    client.post(f"/v1/tasks/{task_id}/cancel")
+    script(app, tool_reply(write("a.txt"), write("b.txt")), text_reply("done"))
+    task_id = submit(client)
+    task = wait_for(
+        client,
+        task_id,
+        lambda t: paused(t)
+        and len([s for s in t["steps"] if s["status"] == "waiting_for_approval"]) == 2,
+    )
+    assert [s["tier"] for s in task["steps"]] == ["batch", "batch"]

@@ -860,16 +860,17 @@ None
 async def _step_responses(
     unit: UnitOfWorkScope, task_id: str, steps: Sequence[Mapping[str, Any]]
 ) -> list[TaskStepResponse]:
-    """Steps of one task with the risk and preview of each step's latest approval request."""
+    """Steps of one task with the risk, tier and preview of each step's latest approval
+    request."""
     assert unit.repositories is not None
     risks = await unit.repositories.approvals.risk_levels_by_step(task_id)
-    previews = await unit.repositories.approvals.previews_by_step(task_id)
+    asked = await unit.repositories.approvals.asked_by_step(task_id)
     return [
         TaskStepResponse.model_validate(
             {
                 **step,
                 "risk_level": risks.get(str(step["id"])),
-                "preview": previews.get(str(step["id"])),
+                **asked.get(str(step["id"]), {}),
             }
         )
         for step in steps
