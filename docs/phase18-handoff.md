@@ -14,45 +14,20 @@ the slice list are in the Phase 18 section of `docs/gui-and-agent-loop-plan.md`.
 | 3 | `285c92b` | `jarvis/approvals/tiers.py` (`TierPolicy`), `Tier`, `[approvals.tiers]`, `auto_approved` event, `tier` on `approval_requested` |
 | extra | `7d98be3` | git tool hardening (not in the slice list, see below) |
 | fix | `537ea4c` | null byte in a path refused (CI failed on Windows with Python 3.13 at `7d98be3`) |
+| 4 | `0e949de` | a turn's Batch calls are asked together (at most 5); `POST /v1/tasks/{id}/steps/batch`; bulk refuses Always ask |
+| 5 | `f46477c` | `jarvis/approvals/preview.py`: the preview is snapshotted when asking; an approved `write_file` is refused if the file changed |
+| 6 | `c4ccb87` | `jarvis task approve --all`: shows every waiting call, asks once |
+| review | `0c8b94c` | review fixes: unreadable file, visible line-ending changes, tier and preview in the approval center |
 
 Local state at `537ea4c`: Windows suite 952 passed, 40 skipped on both Python 3.12 and 3.13;
-ruff 227 and mypy 105 (baseline file lowered to match). At `7d98be3` the macOS CI jobs passed on
-both Pythons. Check CI on the branch head before starting.
+ruff 227 and mypy## Status: all slices done
 
-**`7d98be3` was outside the slice list.** An adversarial pass over slices 2-3 showed that the
-automatic `git` tool could run repository-supplied programs and print `.env` or files outside the
-workspace. Those weaknesses predate Phase 18, but they broke the "never Auto" guarantee, so they
-were fixed. `safe.bareRepository` needs git 2.38 or newer.
+QA (real daemon and CLI, scripted model) and the code review are done: see
+`docs/phase18-review.md`, which also lists every open item. At `0c8b94c`: Windows suite 993 passed,
+40 skipped; ruff 226, mypy 103. What is left: CI green on Windows and macOS at the branch head,
+then the merge into `main` (only when the author says so).
 
-## Next: slice 4 (batching), then 5 and 6
-
-Design worked out for slice 4, not yet written:
-
-- Today the loop pauses on the first call that needs asking (`TaskQueue._execute_step`). When that
-  call is Batch, also create requests for the turn's other pending Batch calls (the `pending`
-  steps after it), at most 5 in all. Always-ask calls wait until the loop reaches them.
-- No migration: read a request's tier from its `approval_requested` event payload
-  (`correlation_id` = request id). Missing, or any value other than `batch`, means not batchable.
-- `jarvis/tasks/decisions.py`: split `decide_step` into "apply one decision" and "queue the task".
-  Queue it only when no step of the task is still `waiting_for_approval`.
-- API: approve or deny with an explicit list of step ids, atomic, refused if any is not a waiting
-  Batch step. No "whatever is pending now": that could approve calls the user never saw.
-- `/v1/approvals/bulk` can approve several Always-ask requests at once today. That has to be
-  refused.
-- A config override of `batch` on a read-only tool is accepted (stricter than Auto), so a batch
-  may hold it.
-
-Slice 5: two `write_file` calls on one file in a batch will make the second refuse on the hash
-check. That is the intended behaviour of decision 6.
-
-## Open, to put in `docs/phase18-review.md`
-
-- Low, predates Phase 18: `get_task_status` with another task's id returns that task's step
-  outputs, even from another project, without asking.
-- Friction, by decision 5: a call with invalid arguments counts as unresolvable, so the user is
-  asked about a call that will then fail validation.
-
-## Still to do after slice 6
+ after slice 6
 
 - `supermatt:qa` on a scratch database (`JARVIS_DATABASE_PATH`) with a scripted model; stop any
   daemon it starts.

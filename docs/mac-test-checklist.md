@@ -14,3 +14,5 @@ baseline.
 
 Nothing. This run covered `test_a_symlink_is_judged_by_where_it_points`
 (`tests/test_approval_scope.py`, posix), which `docs/phase18-handoff.md` asked to have listed here.
+Checked again at `0c8b94c` (2026-12-15): no `macos` or `posix` test was added since `c5559f6`;
+`tests/test_git_hardening.py` runs on every platform. CI is the macOS signal until the next Mac run.

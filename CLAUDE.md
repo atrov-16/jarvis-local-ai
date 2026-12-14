@@ -9,16 +9,16 @@ The author works on two machines: a **Windows laptop** (`C:\jarvis`) at home and
 college. GitHub (`atrov-16/jarvis-local-ai`) is the only sync between them. Commit and push before
 switching machines; pull when starting.
 
-## Where things stand (as of 2026-11-13)
+## Where things stand (as of 2026-12-15)
 
 - `main` is at `7829f08`: Phases 16 and 17 are merged (PR #1). GitHub CI is green on Windows and
-  macOS at `7829f08`. Phase 18 is in progress on `phase18/approval-tiers` (draft PR to `main`);
-  merge it once CI is green on both platforms.
-- Windows suite at `7829f08`: 824 passed, 37 skipped (the skips are macOS/POSIX-only tests).
-  No local macOS run since Phase 17 began; CI is the only macOS signal.
+  macOS at `7829f08`. Phase 18 is complete on `phase18/approval-tiers` (PR #2 to `main`, ready
+  for review); merge it once CI is green on both platforms and the author says so.
+- Windows suite at `0c8b94c` (Phase 18 branch): 993 passed, 40 skipped (the skips are
+  macOS/POSIX-only tests). Last local macOS run: `c5559f6` (2026-12-08), otherwise CI.
 - CI: `.github/workflows/ci.yml` (Windows and macOS, Python 3.12 and 3.13).
 - ruff and mypy are held at the baseline in `.github/static-analysis-baseline.json`
-  (230 / 106 at `7829f08`). Stay at or below it, and lower the numbers when you fix findings.
+  (226 / 103 at `0c8b94c`). Stay at or below it, and lower the numbers when you fix findings.
 - Platform-specific tests use the markers in `tests/_platforms.py` (`windows`, `macos`, `posix`).
   macOS/POSIX-marked tests added since the last Mac run are listed in
   `docs/mac-test-checklist.md`.
@@ -26,8 +26,11 @@ switching machines; pull when starting.
   turn; a denied or failed call is reported back to the model. Every approve or deny goes through
   `jarvis/tasks/decisions.py`. Task events reach clients through `jarvis/tasks/event_relay.py`
   after the transaction commits. Review findings still open: `docs/phase17-review.md`.
-- Phase 18 (approval tiers: Auto, Batch, Always ask): in progress. Decisions and slices are in
-  `docs/gui-and-agent-loop-plan.md`. Phase 19 is the GUI, Phase 20 polish.
+- Phase 18 (approval tiers: Auto, Batch, Always ask): all slices done. Tiers in
+  `jarvis/approvals/tiers.py`, scope in `scope.py`, previews bound to approvals in `preview.py`;
+  `jarvis task approve --all` decides a turn's Batch calls at once. Decisions and slices are in
+  `docs/gui-and-agent-loop-plan.md`; open review items in `docs/phase18-review.md`. Phase 19 is
+  the GUI, Phase 20 polish.
 - The portability list below was written before Phase 16 and has not been re-audited. Check each
   item against the code before working on it.
 
