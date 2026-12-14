@@ -62,3 +62,16 @@
 - **An Always-ask `ls` command:** `approve --all` refused it ("must be decided on its own"), and nothing was approved.
 - **A file edited by hand after the ask:** after approval the write was refused ("Refused: …"). The file kept the hand edit, and the model was told.
 - The QA daemon was stopped afterwards.
+
+## Graphify bot comments on PR #2 (2026-12-12, slice 4)
+
+- **Bulk/batch route refuses to deny an Always-ask call** (`decisions.py` `decide_batch`): as
+  designed (handoff: "refused if any is not a waiting Batch step"). Deny it alone with
+  `task deny --step`. Left as is.
+- **A write inside the workspace is Batch whatever its risk** (`tiers.py`): decision 3 (Batch =
+  `write_file`/`patch_file` inside the workspace). Left as is.
+- **`draft~1.md` counts as outside the workspace on Windows** (`scope.py` `_SHORT_NAME`): it is a
+  valid 8.3 alias shape, so it cannot be told apart from one; it fails closed (an extra prompt).
+  Left as is.
+- **A step in both `approve` and `deny`**: `decide_batch` already refuses it with 422 ("A step is
+  named more than once").
