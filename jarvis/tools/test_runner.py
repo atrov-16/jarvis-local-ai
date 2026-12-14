@@ -69,6 +69,7 @@ class TestToolInput(BaseModel):
 class TestTool(BaseTool):
     """Tool for running automated tests with auto-detection and structured reporting."""
     __test__ = False
+    path_arguments = ("target",)
 
     def __init__(self, runner: CommandRunner) -> None:
         super().__init__(

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from jarvis.approvals.models import Tier
 from jarvis.config import paths
 
 
@@ -38,6 +39,9 @@ class MemoryConfig(BaseModel):
 class ApprovalsConfig(BaseModel):
     mode: str = "terminal_queue"
     reusable_rules_enabled: bool = False
+    # Tool name -> approval tier ("auto", "batch", "always_ask"). An override only applies
+    # if it is at least as strict as the tier derived for the call; otherwise it is ignored.
+    tiers: dict[str, Tier] = Field(default_factory=dict)
 
 
 class TasksConfig(BaseModel):

@@ -44,7 +44,12 @@ class ApprovalCenterService:
                     status="pending",
                     task_id=str(a["task_id"]) if a.get("task_id") else None,
                     created_at=str(a["created_at"]),
-                    metadata={"action_json": a["action_json"]}
+                    # The tier tells a client which requests bulk approval accepts (only
+                    # "batch"); the preview is what the user is shown (Phase 18).
+                    metadata={
+                        "action_json": a["action_json"],
+                        **await unit.repositories.approvals.asked_as(str(a["id"])),
+                    },
                 ))
             
             # 2. Fetch pending memory proposals
@@ -101,6 +106,8 @@ class ApprovalCenterService:
                                 approve=request.action == "approve",
                                 reason=request.reason,
                                 decided_by=user_id,
+                                # Approving several at once is batching: Batch calls only.
+                                batch_only=True,
                             )
                     except DecisionError as e:
                         return {"id": item.id, "success": False, "error": e.detail}

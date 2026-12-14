@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -167,6 +168,12 @@ class TaskStepResponse(BaseModel):
     requires_approval: bool
     # Risk of the call's latest approval request; None if it never needed one.
     risk_level: str | None = None
+    # What the user is shown for the call's latest approval request, snapshotted when it was
+    # created (for write_file: the overwritten file's sha256 and a diff). None if there is none.
+    preview: dict[str, Any] | None = None
+    # The approval tier the call was asked in ("batch", "always_ask"); None if never asked.
+    # Only "batch" calls can be decided together.
+    tier: str | None = None
     attempt_count: int
     output_json: str | None = None
     error: str | None = None
@@ -233,6 +240,18 @@ class TaskDetailResponse(TaskResponse):
 
 class TaskDecisionRequest(BaseModel):
     reason: str | None = Field(None, description="Optional reason for the decision.")
+
+
+class BatchDecisionRequest(BaseModel):
+    """Decide several Batch calls of one task; every step is named explicitly."""
+
+    approve: list[str] = Field(default_factory=list, description="Step ids to approve.")
+    deny: list[str] = Field(default_factory=list, description="Step ids to deny.")
+    reason: str | None = Field(None, description="Optional reason, recorded on each decision.")
+
+
+class BatchDecisionResponse(BaseModel):
+    steps: list[TaskStepResponse]
 
 class UnifiedApprovalItem(BaseModel):
     id: str

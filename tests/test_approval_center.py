@@ -52,6 +52,10 @@ async def test_list_pending_unified(mock_uow, mock_broker, mock_store):
         }
     ])
     
+    unit.repositories.approvals.asked_as = AsyncMock(
+        return_value={"tier": "batch", "preview": None}
+    )
+
     # Mock memory proposals
     unit.repositories.memory.list_proposals = AsyncMock(return_value=[
         {
@@ -69,6 +73,7 @@ async def test_list_pending_unified(mock_uow, mock_broker, mock_store):
     # Sorted by created_at DESC: a1 (12:00) then p1 (11:00)
     assert items[0].id == "a1"
     assert items[0].type == "action"
+    assert items[0].metadata == {"action_json": "{}", "tier": "batch", "preview": None}
     assert items[1].id == "p1"
     assert items[1].type == "memory"
 
@@ -99,7 +104,7 @@ async def test_bulk_approve_mixed(mock_uow, mock_broker, mock_store, monkeypatch
     decide.assert_awaited_once()
     args, kwargs = decide.await_args
     assert args[1] is mock_broker and args[2] == "a1"
-    assert kwargs == {"approve": True, "reason": None, "decided_by": "user"}
+    assert kwargs == {"approve": True, "reason": None, "decided_by": "user", "batch_only": True}
     mock_store.approve.assert_called_once_with("p1")
 
 

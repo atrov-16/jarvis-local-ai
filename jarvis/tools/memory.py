@@ -19,6 +19,8 @@ class SearchMemoryInput(BaseModel):
 class SearchMemoryTool(BaseTool):
     """Tool for searching long-term memory."""
 
+    path_arguments = ()
+
     def __init__(self) -> None:
         super().__init__(
             name="search_memory",
@@ -77,6 +79,8 @@ class CreateMemoryProposalInput(BaseModel):
 
 class CreateMemoryProposalTool(BaseTool):
     """Tool for proposing new memories."""
+
+    path_arguments = ()
 
     def __init__(self) -> None:
         super().__init__(

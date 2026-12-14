@@ -39,6 +39,7 @@ class BuildToolInput(BaseModel):
 class BuildTool(BaseTool):
     """Tool for running build commands and extracting structured summary data."""
     __test__ = False
+    path_arguments = ()  # `target` is a build target name, not a path
 
     def __init__(self, runner: CommandRunner) -> None:
         super().__init__(

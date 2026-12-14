@@ -3,8 +3,9 @@
 A task that needs consent for a tool call is `paused` with the step `waiting_for_approval` and an
 approval request. Deciding it must change all three together, in one transaction:
 
-- approve: request -> approved, step -> approved, task paused -> queued (the worker runs the call);
-- deny:    request -> denied,   step -> skipped (the model is told),  task paused -> queued.
+- approve: request -> approved, step -> approved (the worker runs the call);
+- deny:    request -> denied,   step -> skipped (the model is told);
+- then, once no call of the task is still waiting, task paused -> queued.
 
 `POST /v1/tasks/{id}/steps/{sid}/approve|deny`, `POST /v1/approvals/{id}/approve|deny` and the
 bulk endpoint all go through here, so they cannot drift apart. The rules stay as they were:
@@ -68,7 +69,7 @@ async def load_step_awaiting_decision(
     return request
 
 
-async def decide_step(
+async def apply_step_decision(
     unit: UnitOfWorkScope,
     broker: ApprovalBroker,
     *,
@@ -79,7 +80,7 @@ async def decide_step(
     decided_by: str = "user",
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Approve or deny the tool call a paused task is waiting on; returns the updated step.
+    """Approve or deny one call a paused task is waiting on; the task stays paused.
 
     `request_id`, when given, is the approval request the caller is deciding: it must be the
     step's current request, so a stale request can never drive a newer one.
@@ -89,6 +90,7 @@ async def decide_step(
     if request_id is not None and request["id"] != request_id:
         raise DecisionError(409, "A newer approval request exists for this step.")
     tasks = unit.repositories.tasks
+    denied_step: dict[str, Any] | None = None
 
     if approve:
         # A pending request is approved here; one already approved elsewhere but not yet
@@ -101,10 +103,7 @@ async def decide_step(
             step_id, "approved", from_statuses=("waiting_for_approval",)
         ):
             raise DecisionError(409, "Step state changed; not approved.")
-        if not await tasks.transition(task_id, "queued", from_statuses=("paused",)):
-            raise DecisionError(409, "Task state changed; not approved.")
-        granted, queued_message = "approval_granted", "Task queued after step approval"
-        granted_message = "Step approved by user"
+        granted, granted_message = "approval_granted", "Step approved by user"
     else:
         if not await broker.deny(
             request["id"],
@@ -118,16 +117,12 @@ async def decide_step(
         error_msg = "the user denied this call."
         if reason:
             error_msg += f" Reason: {reason}"
+        denied_step = await tasks.get_step(step_id)
         if not await tasks.transition_step(
             step_id, "skipped", from_statuses=("waiting_for_approval",), error=error_msg
         ):
             raise DecisionError(409, "Step state changed; not denied.")
-        if not await tasks.transition(task_id, "queued", from_statuses=("paused",)):
-            raise DecisionError(409, "Task state changed; not denied.")
-        granted, queued_message = "approval_denied", (
-            "Task queued after step denial; the model will be told"
-        )
-        granted_message = "Step denied by user"
+        granted, granted_message = "approval_denied", "Step denied by user"
 
     await tasks.insert_event(
         task_id=task_id,
@@ -137,17 +132,77 @@ async def decide_step(
         payload={"reason": reason},
         correlation_id=request["id"],
     )
-    await tasks.insert_event(
-        task_id=task_id,
-        step_id=step_id,
-        event_type="status_change",
-        message=queued_message,
-        payload={"status": "queued", "previous_status": "paused"},
-        correlation_id=request["id"],
-    )
+    if not approve:
+        assert denied_step is not None
+        # The call will never run: close it for clients (the relay publishes `step_failed` as a
+        # completed call with success=False).
+        await tasks.insert_event(
+            task_id=task_id,
+            step_id=step_id,
+            event_type="step_failed",
+            message=f"Call not run: {error_msg}",
+            payload={
+                "error": error_msg,
+                "tool_call_id": denied_step.get("tool_call_id"),
+                "tool_name": denied_step.get("tool_name"),
+            },
+            severity="warning",
+            correlation_id=request["id"],
+        )
     updated = await tasks.get_step(step_id)
     assert updated is not None
     return updated
+
+
+async def queue_if_decided(unit: UnitOfWorkScope, task_id: str) -> bool:
+    """Put the paused task back in the queue once none of its calls is waiting for a decision.
+
+    A batch is several calls asked about at once; the loop goes on only when all are decided.
+    """
+    assert unit.repositories is not None
+    tasks = unit.repositories.tasks
+    if any(s["status"] == "waiting_for_approval" for s in await tasks.list_steps(task_id)):
+        return False
+    if not await tasks.transition(task_id, "queued", from_statuses=("paused",)):
+        raise DecisionError(409, "Task state changed; not queued.")
+    await tasks.insert_event(
+        task_id=task_id,
+        event_type="status_change",
+        message="Task queued: every call it asked about is decided",
+        payload={"status": "queued", "previous_status": "paused"},
+    )
+    return True
+
+
+async def decide_step(
+    unit: UnitOfWorkScope,
+    broker: ApprovalBroker,
+    *,
+    task_id: str,
+    step_id: str,
+    approve: bool,
+    reason: str | None = None,
+    decided_by: str = "user",
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Approve or deny the tool call a paused task is waiting on; returns the updated step.
+
+    The task goes back in the queue when no other call of it is still waiting.
+    `request_id`, when given, is the approval request the caller is deciding: it must be the
+    step's current request, so a stale request can never drive a newer one.
+    """
+    step = await apply_step_decision(
+        unit,
+        broker,
+        task_id=task_id,
+        step_id=step_id,
+        approve=approve,
+        reason=reason,
+        decided_by=decided_by,
+        request_id=request_id,
+    )
+    await queue_if_decided(unit, task_id)
+    return step
 
 
 async def decide_approval(
@@ -158,12 +213,15 @@ async def decide_approval(
     approve: bool,
     reason: str | None = None,
     decided_by: str = "user",
+    batch_only: bool = False,
 ) -> None:
     """Approve or deny an approval request by its own id.
 
     A request for a task's tool call drives the step and the task (see `decide_step`). Any other
     request (not tied to a step) only has its own state changed. Only pending requests can be
-    decided.
+    decided. With `batch_only` (the bulk endpoint), only a Batch call can be approved: an
+    Always-ask call, or a request with no tier, must be approved on its own. Denying is always
+    allowed.
     """
     assert unit.repositories is not None
     request = await unit.repositories.approvals.get(approval_id)
@@ -174,6 +232,13 @@ async def decide_approval(
         raise DecisionError(
             409, f"Approval request is {request['status']}; only pending requests can be {verb}."
         )
+
+    if (
+        batch_only
+        and approve
+        and not await unit.repositories.approvals.is_batchable(approval_id)
+    ):
+        raise DecisionError(409, "Not a batch call; it must be approved on its own.")
 
     if request["task_id"] and request["step_id"] and request["action_type"] == "tool":
         await decide_step(
@@ -193,3 +258,48 @@ async def decide_approval(
         raise DecisionError(
             409, f"Approval request is no longer pending; only pending requests can be {verb}."
         )
+
+
+async def decide_batch(
+    unit: UnitOfWorkScope,
+    broker: ApprovalBroker,
+    *,
+    task_id: str,
+    approve: list[str],
+    deny: list[str],
+    reason: str | None = None,
+    decided_by: str = "user",
+) -> list[dict[str, Any]]:
+    """Approve and deny several Batch calls of a paused task at once; returns the steps.
+
+    Only the steps named are decided, so nothing the user did not see is approved. All or
+    nothing: if any step is not a waiting Batch call of this task, none is decided (the caller
+    rolls the transaction back on `DecisionError`). Each call is still its own single-use
+    approval.
+    """
+    assert unit.repositories is not None
+    named = [*approve, *deny]
+    if not named:
+        raise DecisionError(422, "Name at least one step to approve or deny.")
+    if len(set(named)) != len(named):
+        raise DecisionError(422, "A step is named more than once.")
+    for step_id in named:
+        request = await load_step_awaiting_decision(unit, task_id, step_id)
+        if not await unit.repositories.approvals.is_batchable(request["id"]):
+            raise DecisionError(
+                409, f"Step {step_id} is not a batch call; it must be decided on its own."
+            )
+    decided = [
+        await apply_step_decision(
+            unit,
+            broker,
+            task_id=task_id,
+            step_id=step_id,
+            approve=step_id in approve,
+            reason=reason,
+            decided_by=decided_by,
+        )
+        for step_id in named
+    ]
+    await queue_if_decided(unit, task_id)
+    return decided

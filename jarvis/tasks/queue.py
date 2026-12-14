@@ -22,10 +22,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from jarvis.approvals.broker import ApprovalBroker
-from jarvis.approvals.models import ApprovalActionType, ProposedAction, RiskLevel
+from jarvis.approvals.models import ApprovalActionType, ProposedAction, RiskLevel, Tier
+from jarvis.approvals.preview import snapshot
+from jarvis.approvals.tiers import TierPolicy
 from jarvis.core.event_bus import EventBus
 from jarvis.memory.store import MemoryStore
 from jarvis.models.router import ModelRouter
@@ -36,12 +39,16 @@ from jarvis.tasks.agent_loop import (
     AgentLoop,
     StepOutcome,
 )
+from jarvis.tools.base import BaseTool
 from jarvis.tools.executor import ToolExecutor
+from jarvis.tools.filesystem import WriteFileTool
 
 LOG = logging.getLogger(__name__)
 
 # States in which the worker may still be acting on a task.
 ACTIVE_STATUSES = ("queued", "planning", "running")
+# At most this many Batch calls of one turn are asked about together (decision 2).
+MAX_BATCH_SIZE = 5
 
 
 def _call_identity(step: dict[str, Any]) -> dict[str, object]:
@@ -60,11 +67,17 @@ class TaskQueue:
         *,
         max_turns: int = DEFAULT_MAX_TURNS,
         max_tool_calls_per_turn: int = DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+        tier_overrides: Mapping[str, Tier] | None = None,
     ) -> None:
         self._uow = uow
         self._event_bus = event_bus
         self._tool_executor = tool_executor
         self._approval_broker = approval_broker
+        self._tier_policy = TierPolicy(approval_broker, tier_overrides)
+        known = {tool.name for tool in tool_executor._registry.list_tools()}
+        for name in sorted(set(tier_overrides or {}) - known):
+            # A typo would otherwise look like a stricter setting that is silently missing.
+            LOG.warning("approvals.tiers names an unknown tool %r; it has no effect.", name)
         self._worker_task: asyncio.Task[None] | None = None
         self._event_listener_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -194,37 +207,39 @@ class TaskQueue:
 
             task = await unit.repositories.tasks.get(task_id)
             assert task is not None
-            project_id = task["project_id"]
+            project_id = str(task["project_id"]) if task["project_id"] else None
 
             # Get tool info
             try:
                 tool = self._tool_executor._registry.get(tool_name)
-                tool_category = tool.category
             except KeyError:
                 error = f"Tool not found: {tool_name}"
                 await self._record_step_failure(unit, task_id, current_step, error)
                 return StepOutcome.FAILED
 
             # Unified Risk Classification
-            proposed_action = ProposedAction(
-                action_type=ApprovalActionType.TOOL,
-                summary=f"Execute tool: {tool_name} ({step['title']})",
-                action_json=step["input_json"] or "{}",
-                task_id=task_id,
-                step_id=step_id,
-                context_id=project_id,
+            proposed_action = self._proposed_action(task_id, current_step, project_id)
+
+            # The same workspaces judge the call here and confine the tool when it runs.
+            workspaces = (
+                await unit.repositories.projects.list_workspaces(project_id) if project_id else []
+            )
+            assessment = await self._tier_policy.assess(proposed_action, tool, workspaces)
+            risk_level = assessment.risk_level
+
+            approvals = unit.repositories.approvals
+            approval_req = await approvals.get_latest_for_step(task_id, step_id, "tool")
+            # A step that was ever asked about stays on the approval path, even if it would
+            # now be automatic: what the user approved is what gets verified and consumed.
+            needs_approval = (
+                assessment.tier is not Tier.AUTO
+                or bool(current_step["requires_approval"])
+                or approval_req is not None
             )
 
-            # Simple workspace check for now
-            is_outside = False # Placeholder for path-level checks
-            risk_level = await self._approval_broker.get_risk_level(proposed_action, tool_category, is_outside)
-
-            needs_approval = (risk_level != RiskLevel.LOW) or bool(current_step["requires_approval"])
-
             approval_request_id = None
+            expected_base: dict[str, Any] | None = None
             if needs_approval:
-                approvals = unit.repositories.approvals
-                approval_req = await approvals.get_latest_for_step(task_id, step_id, "tool")
                 consumed = bool(
                     approval_req
                     and approval_req["status"] == "approved"
@@ -232,36 +247,23 @@ class TaskQueue:
                 )
 
                 if not approval_req or approval_req["status"] != "approved" or consumed:
-                    correlation_id = approval_req["id"] if approval_req else None
-                    if not approval_req or approval_req["status"] != "pending":
-                        # None yet, or the last one was denied/expired/cancelled or already
-                        # used for a previous attempt: this attempt needs fresh consent.
-                        proposed_action.risk_level = risk_level
-                        correlation_id = await self._approval_broker.create_request(
-                            proposed_action, unit=unit
-                        )
-
-                    message = (
-                        f"Step '{step['title']}' requires approval (Risk: {risk_level.value})."
+                    asked_tier = (
+                        # An automatic call that still has to be asked is asked alone.
+                        Tier.ALWAYS_ASK if assessment.tier is Tier.AUTO else assessment.tier
                     )
-                    if consumed:
-                        message += " The previous approval was already used by an earlier attempt."
-                    await unit.repositories.tasks.update_step(step_id, status="waiting_for_approval")
-                    await unit.repositories.tasks.insert_event(
-                        task_id=task_id,
-                        step_id=step_id,
-                        event_type="approval_requested",
-                        message=message,
-                        payload={
-                            "status": "waiting_for_approval",
-                            "risk_level": risk_level.value,
-                            "approval_id": correlation_id,
-                            "tool_call_id": current_step["tool_call_id"],
-                            "tool_name": tool_name,
-                        },
-                        severity="warning",
-                        correlation_id=correlation_id,
+                    await self._ask(
+                        unit,
+                        task_id,
+                        current_step,
+                        proposed_action,
+                        risk_level,
+                        asked_tier,
+                        approval_req,
+                        preview_of=(tool, workspaces),
+                        consumed=consumed,
                     )
+                    if asked_tier is Tier.BATCH:
+                        await self._ask_rest_of_batch(unit, task_id, workspaces)
                     # Halt task execution
                     if await unit.repositories.tasks.transition(
                         task_id, "paused", from_statuses=("running",)
@@ -276,6 +278,19 @@ class TaskQueue:
                     return StepOutcome.PAUSED
 
                 approval_request_id = approval_req["id"]
+                if type(tool) is WriteFileTool:
+                    # The write runs only on the file the user was shown (decision 6).
+                    expected_base = await approvals.preview_for(approval_request_id)
+                    if expected_base is None:
+                        await self._record_step_failure(
+                            unit,
+                            task_id,
+                            current_step,
+                            "Not run: this write was approved without a recorded preview of "
+                            "the file, so it is not bound to what the user saw.",
+                            correlation_id=approval_request_id,
+                        )
+                        return StepOutcome.FAILED
 
             # 2. Mark step as running, but only if the task is still running: a cancel that
             # landed after the loop's last check must stop the call here. The no-op
@@ -285,6 +300,19 @@ class TaskQueue:
             ):
                 LOG.info(f"Task {task_id} stopped running; not starting step {step_id}.")
                 return StepOutcome.STOPPED
+            if not needs_approval:
+                # Nobody is asked about this call, so the log records why.
+                await unit.repositories.tasks.insert_event(
+                    task_id=task_id,
+                    step_id=step_id,
+                    event_type="auto_approved",
+                    message=f"Ran without asking: {step['title']}",
+                    payload={
+                        "tier": assessment.tier.value,
+                        "risk_level": risk_level.value,
+                        **_call_identity(current_step),
+                    },
+                )
             # The step_started event carries the approval id; it is written in this same
             # transaction and marks the approval as consumed.
             await unit.repositories.tasks.update_step(
@@ -302,19 +330,15 @@ class TaskQueue:
             )
 
         # 3. Context Preparation
-        async with self._uow.begin() as unit:
-            assert unit.repositories is not None
-            workspaces = []
-            if project_id:
-                workspaces = await unit.repositories.projects.list_workspaces(project_id)
-
-            context = {
-                "uow": self._uow,
-                "project_id": project_id,
-                "task_id": task_id,
-                "current_task_id": task_id,
-                "workspaces": workspaces
-            }
+        context: dict[str, Any] = {
+            "uow": self._uow,
+            "project_id": project_id,
+            "task_id": task_id,
+            "current_task_id": task_id,
+            "workspaces": workspaces,
+        }
+        if expected_base is not None:
+            context["expected_base"] = expected_base
 
         # 4. Actual Execution
         result = await self._tool_executor.execute_step(
@@ -356,6 +380,118 @@ class TaskQueue:
                 timeout=result.timeout_occurred,
             )
             return StepOutcome.FAILED
+
+    async def _ask(
+        self,
+        unit: UnitOfWorkScope,
+        task_id: str,
+        step: dict[str, Any],
+        proposed_action: ProposedAction,
+        risk_level: RiskLevel,
+        tier: Tier,
+        approval_req: dict[str, Any] | None,
+        *,
+        preview_of: tuple[BaseTool, list[dict[str, Any]]],
+        consumed: bool = False,
+    ) -> None:
+        """Put `step` in front of the user: a fresh request unless one is still pending.
+
+        A fresh request snapshots the call's preview (`preview_of` is the tool and the
+        workspaces); asking again about a pending request repeats its snapshot."""
+        assert unit.repositories is not None
+        correlation_id = approval_req["id"] if approval_req else None
+        if not approval_req or approval_req["status"] != "pending":
+            # None yet, or the last one was denied/expired/cancelled or already used for a
+            # previous attempt: this attempt needs fresh consent.
+            proposed_action.risk_level = risk_level
+            correlation_id = await self._approval_broker.create_request(proposed_action, unit=unit)
+            tool, workspaces = preview_of
+            preview = snapshot(tool, step["input_json"], workspaces)
+        else:
+            preview = await unit.repositories.approvals.preview_for(str(correlation_id))
+
+        message = f"Step '{step['title']}' requires approval (Risk: {risk_level.value})."
+        if consumed:
+            message += " The previous approval was already used by an earlier attempt."
+        await unit.repositories.tasks.update_step(step["id"], status="waiting_for_approval")
+        await unit.repositories.tasks.insert_event(
+            task_id=task_id,
+            step_id=step["id"],
+            event_type="approval_requested",
+            message=message,
+            payload={
+                "status": "waiting_for_approval",
+                "risk_level": risk_level.value,
+                # Read back when the user decides a batch: only `batch` can be batched.
+                "tier": tier.value,
+                "approval_id": correlation_id,
+                "tool_call_id": step["tool_call_id"],
+                "tool_name": step["tool_name"],
+                **({"preview": preview} if preview is not None else {}),
+            },
+            severity="warning",
+            correlation_id=correlation_id,
+        )
+
+    async def _ask_rest_of_batch(
+        self,
+        unit: UnitOfWorkScope,
+        task_id: str,
+        workspaces: list[dict[str, Any]],
+    ) -> None:
+        """Ask about the other pending Batch calls of the turn, with the one just asked about.
+
+        Every step of an earlier turn has finished before the model is asked again, and a step
+        stays pending until it is asked about or run, so the pending steps are the rest of the
+        turn. Always-ask calls are left alone:
+        each is asked on its own when the loop reaches it.
+        """
+        assert unit.repositories is not None
+        tasks = unit.repositories.tasks
+        task = await tasks.get(task_id)
+        assert task is not None
+        project_id = str(task["project_id"]) if task["project_id"] else None
+        room = MAX_BATCH_SIZE - 1
+        for row in await tasks.list_steps(task_id):
+            step: dict[str, Any] = dict(row)
+            if room <= 0:
+                break
+            if step["status"] != "pending":
+                continue
+            try:
+                tool = self._tool_executor._registry.get(step["tool_name"])
+            except KeyError:
+                continue  # Fails when the loop reaches it.
+            if step["requires_approval"]:
+                continue  # Asked alone (see `_execute_step`).
+            action = self._proposed_action(task_id, step, project_id)
+            assessment = await self._tier_policy.assess(action, tool, workspaces)
+            if assessment.tier is not Tier.BATCH:
+                continue
+            await self._ask(
+                unit,
+                task_id,
+                step,
+                action,
+                assessment.risk_level,
+                Tier.BATCH,
+                None,
+                preview_of=(tool, workspaces),
+            )
+            room -= 1
+
+    @staticmethod
+    def _proposed_action(
+        task_id: str, step: dict[str, Any], project_id: str | None
+    ) -> ProposedAction:
+        return ProposedAction(
+            action_type=ApprovalActionType.TOOL,
+            summary=f"Execute tool: {step['tool_name']} ({step['title']})",
+            action_json=step["input_json"] or "{}",
+            task_id=task_id,
+            step_id=step["id"],
+            context_id=project_id,
+        )
 
     async def _record_step_failure(
         self,

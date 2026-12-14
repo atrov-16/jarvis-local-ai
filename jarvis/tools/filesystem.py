@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import time
 from pathlib import Path
@@ -26,6 +27,8 @@ class PatchFileInput(BaseModel):
 
 class PatchFileTool(BaseTool):
     """Tool for surgical file patching."""
+
+    path_arguments = ("path",)
 
     def __init__(self) -> None:
         super().__init__(
@@ -123,6 +126,8 @@ class ReadFileInput(BaseModel):
 class ReadFileTool(BaseTool):
     """Tool for reading file contents."""
 
+    path_arguments = ("path",)
+
     def __init__(self) -> None:
         super().__init__(
             name="read_file",
@@ -153,6 +158,8 @@ class ListDirectoryInput(BaseModel):
 
 class ListDirectoryTool(BaseTool):
     """Tool for listing directory contents."""
+
+    path_arguments = ("path",)
 
     def __init__(self) -> None:
         super().__init__(
@@ -188,6 +195,19 @@ class ListDirectoryTool(BaseTool):
             return ToolResult(success=False, error=str(e))
 
 
+def _base_changed(path: Path, expected: dict[str, Any]) -> str | None:
+    """Why `path` is no longer the file recorded in `expected` (`exists`, `sha256`)."""
+    if not expected.get("exists"):
+        if path.exists():
+            return f"{path} did not exist when the write was approved, and now it does"
+        return None
+    if not path.is_file():
+        return f"{path} existed when the write was approved, and now it does not"
+    if hashlib.sha256(path.read_bytes()).hexdigest() != expected.get("sha256"):
+        return f"{path} changed after the write was approved"
+    return None
+
+
 class WriteFileInput(BaseModel):
     path: str = Field(..., description="Path to the file to write.")
     content: str = Field(..., description="Content to write to the file.")
@@ -195,6 +215,8 @@ class WriteFileInput(BaseModel):
 
 class WriteFileTool(BaseTool):
     """Tool for writing file contents."""
+
+    path_arguments = ("path",)
 
     def __init__(self) -> None:
         super().__init__(
@@ -210,10 +232,21 @@ class WriteFileTool(BaseTool):
         try:
             workspaces = kwargs.get("workspaces", [])
             path = authorize_path(kwargs["path"], workspaces).path
-            
+
+            # Set by the task queue (never by the model): the file as the user was shown it
+            # when asked. The write runs only on that file (Phase 18, decision 6).
+            expected = kwargs.get("expected_base")
+            if expected is not None:
+                changed = _base_changed(path, expected)
+                if changed:
+                    return ToolResult(
+                        success=False,
+                        error=f"Refused: {changed}. Nothing was written; read the file again.",
+                    )
+
             # Ensure parent directory exists
             path.parent.mkdir(parents=True, exist_ok=True)
-            
+
             # Bytes, so the content is stored exactly as given (no \n -> \r\n on Windows).
             path.write_bytes(kwargs["content"].encode("utf-8"))
             return ToolResult(success=True, data=f"File written successfully: {path}")
@@ -227,6 +260,8 @@ class DeleteFileInput(BaseModel):
 
 class DeleteFileTool(BaseTool):
     """Tool for safe file deletion via soft-delete."""
+
+    path_arguments = ("path",)
 
     def __init__(self) -> None:
         super().__init__(
@@ -276,6 +311,8 @@ class RestoreFileInput(BaseModel):
 
 class RestoreFileTool(BaseTool):
     """Tool for restoring deleted files from trash."""
+
+    path_arguments = ("workspace_path",)
 
     def __init__(self) -> None:
         super().__init__(

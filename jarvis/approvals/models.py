@@ -15,6 +15,13 @@ class RiskLevel(str, Enum):
     CRITICAL = "critical"
 
 
+class Tier(str, Enum):
+    """How a tool call is approved (`jarvis/approvals/tiers.py`)."""
+    AUTO = "auto"  # runs without asking
+    BATCH = "batch"  # asked, together with the other batch calls of the same turn
+    ALWAYS_ASK = "always_ask"  # asked on its own
+
+
 class ApprovalActionType(str, Enum):
     """Types of actions that can be approved."""
     TOOL = "tool"

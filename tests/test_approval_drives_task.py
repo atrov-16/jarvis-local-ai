@@ -140,7 +140,9 @@ def test_an_unknown_request_is_404(client):
     assert client.post("/v1/approvals/nope/deny", json={}).status_code == 404
 
 
-def test_bulk_approve_drives_the_task_like_the_single_route(client, app, write_tool):
+def test_bulk_does_not_approve_an_always_ask_call(client, app, write_tool):
+    # Phase 18: bulk approval is batching, and an Always-ask call is never batched. Bulk
+    # approval of Batch calls is in tests/test_approval_batching.py.
     task_id, _, approval_id = paused_with_request(client, app)
 
     resp = client.post(
@@ -148,10 +150,10 @@ def test_bulk_approve_drives_the_task_like_the_single_route(client, app, write_t
         json={"action": "approve", "items": [{"id": approval_id, "type": "action"}]},
     )
 
-    assert resp.status_code == 200 and resp.json()["summary"]["success"] == 1
-    task = wait_for(client, task_id, lambda t: t["status"] == "completed")
-    assert task["final_answer"] == "All done."
-    assert write_tool.calls == [{"text": "hello"}]
+    assert resp.status_code == 200 and resp.json()["summary"]["success"] == 0
+    time.sleep(1.5)  # longer than the worker's poll interval
+    assert client.get(f"/v1/tasks/{task_id}").json()["status"] == "paused"
+    assert write_tool.calls == []
 
 
 def test_bulk_deny_drives_the_task_like_the_single_route(client, app, write_tool):
