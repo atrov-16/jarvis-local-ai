@@ -27,6 +27,7 @@ from typing import Any
 
 from jarvis.approvals.broker import ApprovalBroker
 from jarvis.approvals.models import ApprovalActionType, ProposedAction, RiskLevel, Tier
+from jarvis.approvals.preview import snapshot
 from jarvis.approvals.tiers import TierPolicy
 from jarvis.core.event_bus import EventBus
 from jarvis.memory.store import MemoryStore
@@ -38,7 +39,9 @@ from jarvis.tasks.agent_loop import (
     AgentLoop,
     StepOutcome,
 )
+from jarvis.tools.base import BaseTool
 from jarvis.tools.executor import ToolExecutor
+from jarvis.tools.filesystem import WriteFileTool
 
 LOG = logging.getLogger(__name__)
 
@@ -235,6 +238,7 @@ class TaskQueue:
             )
 
             approval_request_id = None
+            expected_base: dict[str, Any] | None = None
             if needs_approval:
                 consumed = bool(
                     approval_req
@@ -255,6 +259,7 @@ class TaskQueue:
                         risk_level,
                         asked_tier,
                         approval_req,
+                        preview_of=(tool, workspaces),
                         consumed=consumed,
                     )
                     if asked_tier is Tier.BATCH:
@@ -273,6 +278,19 @@ class TaskQueue:
                     return StepOutcome.PAUSED
 
                 approval_request_id = approval_req["id"]
+                if type(tool) is WriteFileTool:
+                    # The write runs only on the file the user was shown (decision 6).
+                    expected_base = await approvals.preview_for(approval_request_id)
+                    if expected_base is None:
+                        await self._record_step_failure(
+                            unit,
+                            task_id,
+                            current_step,
+                            "Not run: this write was approved without a recorded preview of "
+                            "the file, so it is not bound to what the user saw.",
+                            correlation_id=approval_request_id,
+                        )
+                        return StepOutcome.FAILED
 
             # 2. Mark step as running, but only if the task is still running: a cancel that
             # landed after the loop's last check must stop the call here. The no-op
@@ -319,6 +337,8 @@ class TaskQueue:
             "current_task_id": task_id,
             "workspaces": workspaces,
         }
+        if expected_base is not None:
+            context["expected_base"] = expected_base
 
         # 4. Actual Execution
         result = await self._tool_executor.execute_step(
@@ -371,9 +391,13 @@ class TaskQueue:
         tier: Tier,
         approval_req: dict[str, Any] | None,
         *,
+        preview_of: tuple[BaseTool, list[dict[str, Any]]],
         consumed: bool = False,
     ) -> None:
-        """Put `step` in front of the user: a fresh request unless one is still pending."""
+        """Put `step` in front of the user: a fresh request unless one is still pending.
+
+        A fresh request snapshots the call's preview (`preview_of` is the tool and the
+        workspaces); asking again about a pending request repeats its snapshot."""
         assert unit.repositories is not None
         correlation_id = approval_req["id"] if approval_req else None
         if not approval_req or approval_req["status"] != "pending":
@@ -381,6 +405,10 @@ class TaskQueue:
             # previous attempt: this attempt needs fresh consent.
             proposed_action.risk_level = risk_level
             correlation_id = await self._approval_broker.create_request(proposed_action, unit=unit)
+            tool, workspaces = preview_of
+            preview = snapshot(tool, step["input_json"], workspaces)
+        else:
+            preview = await unit.repositories.approvals.preview_for(str(correlation_id))
 
         message = f"Step '{step['title']}' requires approval (Risk: {risk_level.value})."
         if consumed:
@@ -399,6 +427,7 @@ class TaskQueue:
                 "approval_id": correlation_id,
                 "tool_call_id": step["tool_call_id"],
                 "tool_name": step["tool_name"],
+                **({"preview": preview} if preview is not None else {}),
             },
             severity="warning",
             correlation_id=correlation_id,
@@ -440,7 +469,14 @@ class TaskQueue:
             if assessment.tier is not Tier.BATCH:
                 continue
             await self._ask(
-                unit, task_id, step, action, assessment.risk_level, Tier.BATCH, None
+                unit,
+                task_id,
+                step,
+                action,
+                assessment.risk_level,
+                Tier.BATCH,
+                None,
+                preview_of=(tool, workspaces),
             )
             room -= 1
 

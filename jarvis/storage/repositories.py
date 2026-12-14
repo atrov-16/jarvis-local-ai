@@ -1204,6 +1204,45 @@ class ApprovalRepository:
             tiers.append(payload.get("tier") if isinstance(payload, dict) else None)
         return bool(tiers) and all(tier == "batch" for tier in tiers)
 
+    async def preview_for(self, approval_id: str) -> dict[str, Any] | None:
+        """The preview snapshotted when the request was created (Phase 18, decision 6).
+
+        It is in the payload of the request's first `approval_requested` event; later events
+        for the same request repeat it. None if the request has no snapshot."""
+        cursor = await self._connection.execute(
+            "SELECT payload_json FROM task_events "
+            "WHERE event_type = 'approval_requested' AND correlation_id = ? "
+            "ORDER BY rowid ASC LIMIT 1",
+            (approval_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"] or "null")
+        except ValueError:
+            return None
+        preview = payload.get("preview") if isinstance(payload, dict) else None
+        return preview if isinstance(preview, dict) else None
+
+    async def previews_by_step(self, task_id: str) -> dict[str, dict[str, Any]]:
+        """The snapshot of the latest tool approval request of each step that has one."""
+        cursor = await self._connection.execute(
+            """
+            SELECT step_id, id FROM approval_requests
+            WHERE task_id = ? AND step_id IS NOT NULL AND action_type = 'tool'
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (task_id,),
+        )
+        latest = {str(row["step_id"]): str(row["id"]) for row in await cursor.fetchall()}
+        previews = {}
+        for step_id, approval_id in latest.items():
+            preview = await self.preview_for(approval_id)
+            if preview is not None:
+                previews[step_id] = preview
+        return previews
+
     async def cancel_pending_for_task(self, task_id: str, reason: str | None = None) -> int:
         cursor = await self._connection.execute(
             """

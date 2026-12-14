@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -74,7 +74,7 @@ from jarvis.models.router import ModelRouter
 from jarvis.projects.registry import ProjectRegistry
 from jarvis.storage.connection import resolve_database_path, sqlite_connection
 from jarvis.storage.migrations import run_migrations
-from jarvis.storage.unit_of_work import UnitOfWork
+from jarvis.storage.unit_of_work import UnitOfWork, UnitOfWorkScope
 from jarvis.tasks.command_runner import CommandRunner
 from jarvis.tasks.agent_loop import title_from_request
 from jarvis.tasks.decisions import DecisionError, decide_approval, decide_batch, decide_step
@@ -585,12 +585,7 @@ def create_app(
             
             steps = await unit.repositories.tasks.list_steps(task_id)
             events = await unit.repositories.tasks.list_events(task_id)
-            risks = await unit.repositories.approvals.risk_levels_by_step(task_id)
-
-            task["steps"] = [
-                TaskStepResponse.model_validate({**s, "risk_level": risks.get(str(s["id"]))})
-                for s in steps
-            ]
+            task["steps"] = await _step_responses(unit, task_id, steps)
             task["events"] = [TaskEventResponse.model_validate(e) for e in events]
 
             return TaskDetailResponse.model_validate(task)
@@ -680,9 +675,8 @@ def create_app(
                 )
             except DecisionError as e:
                 raise HTTPException(status_code=e.status_code, detail=e.detail) from None
-            assert unit.repositories is not None
-            risks = await unit.repositories.approvals.risk_levels_by_step(task_id)
-            return TaskStepResponse.model_validate({**step, "risk_level": risks.get(step_id)})
+            [response] = await _step_responses(unit, task_id, [step])
+            return response
 
     @app.post("/v1/tasks/{task_id}/steps/{step_id}/approve", response_model=TaskStepResponse)
     async def approve_task_step(
@@ -723,17 +717,11 @@ def create_app(
                     deny=data.deny,
                     reason=data.reason,
                 )
-                assert unit.repositories is not None
-                risks = await unit.repositories.approvals.risk_levels_by_step(task_id)
+                responses = await _step_responses(unit, task_id, steps)
         except DecisionError as e:
             # Raised inside the transaction, so nothing of the batch was kept.
             raise HTTPException(status_code=e.status_code, detail=e.detail) from None
-        return BatchDecisionResponse(
-            steps=[
-                TaskStepResponse.model_validate({**s, "risk_level": risks.get(s["id"])})
-                for s in steps
-            ]
-        )
+        return BatchDecisionResponse(steps=responses)
 
     @app.post("/v1/tasks/{task_id}/cancel")
     async def cancel_task(task_id: str, _: None = Depends(require_api_token)) -> JSONResponse:
@@ -869,4 +857,20 @@ def _extract_token(authorization: str | None, x_jarvis_api_token: str | None) ->
 None
 
 
-
+async def _step_responses(
+    unit: UnitOfWorkScope, task_id: str, steps: Sequence[Mapping[str, Any]]
+) -> list[TaskStepResponse]:
+    """Steps of one task with the risk and preview of each step's latest approval request."""
+    assert unit.repositories is not None
+    risks = await unit.repositories.approvals.risk_levels_by_step(task_id)
+    previews = await unit.repositories.approvals.previews_by_step(task_id)
+    return [
+        TaskStepResponse.model_validate(
+            {
+                **step,
+                "risk_level": risks.get(str(step["id"])),
+                "preview": previews.get(str(step["id"])),
+            }
+        )
+        for step in steps
+    ]

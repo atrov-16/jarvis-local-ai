@@ -18,7 +18,9 @@ LOG = logging.getLogger(__name__)
 
 # Execution context the tool must receive from Jarvis, never from model-supplied input:
 # these decide what a tool may touch.
-RESERVED_CONTEXT_KEYS = frozenset({"workspaces", "uow", "project_id", "current_task_id"})
+RESERVED_CONTEXT_KEYS = frozenset(
+    {"workspaces", "uow", "project_id", "current_task_id", "expected_base"}
+)
 
 
 def _merge_context(

@@ -538,7 +538,9 @@ def _print_call(step: dict) -> None:
     risk = step.get("risk_level")
     header = f"{step.get('tool_name') or 'call'}" + (f"  (risk: {risk})" if risk else "")
     console.print(Text(header, style="bold yellow"))
-    for kind, text in describe_call(step.get("tool_name"), step.get("input_json")):
+    for kind, text in describe_call(
+        step.get("tool_name"), step.get("input_json"), step.get("preview")
+    ):
         console.print(Text("  " + text, style=_CALL_LINE_STYLES.get(kind, "")))
 
 

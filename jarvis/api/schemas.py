@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -167,6 +168,9 @@ class TaskStepResponse(BaseModel):
     requires_approval: bool
     # Risk of the call's latest approval request; None if it never needed one.
     risk_level: str | None = None
+    # What the user is shown for the call's latest approval request, snapshotted when it was
+    # created (for write_file: the overwritten file's sha256 and a diff). None if there is none.
+    preview: dict[str, Any] | None = None
     attempt_count: int
     output_json: str | None = None
     error: str | None = None
