@@ -1229,6 +1229,16 @@ class ApprovalRepository:
         preview = (await self._first_requested_payload(approval_id)).get("preview")
         return preview if isinstance(preview, dict) else None
 
+    async def asked_as(self, approval_id: str) -> dict[str, Any]:
+        """The `tier` the request was asked in and its `preview` snapshot (either may be None)."""
+        payload = await self._first_requested_payload(approval_id)
+        tier = payload.get("tier")
+        preview = payload.get("preview")
+        return {
+            "tier": tier if isinstance(tier, str) else None,
+            "preview": preview if isinstance(preview, dict) else None,
+        }
+
     async def asked_by_step(self, task_id: str) -> dict[str, dict[str, Any]]:
         """For each step of the task that was asked about: the `tier` it was asked in and its
         `preview` snapshot (either may be None), from its latest tool approval request."""
@@ -1242,16 +1252,9 @@ class ApprovalRepository:
         )
         # Ascending, so the latest request of a step overwrites the earlier ones.
         latest = {str(row["step_id"]): str(row["id"]) for row in await cursor.fetchall()}
-        asked: dict[str, dict[str, Any]] = {}
-        for step_id, approval_id in latest.items():
-            payload = await self._first_requested_payload(approval_id)
-            tier = payload.get("tier")
-            preview = payload.get("preview")
-            asked[step_id] = {
-                "tier": tier if isinstance(tier, str) else None,
-                "preview": preview if isinstance(preview, dict) else None,
-            }
-        return asked
+        return {
+            step_id: await self.asked_as(approval_id) for step_id, approval_id in latest.items()
+        }
 
     async def cancel_pending_for_task(self, task_id: str, reason: str | None = None) -> int:
         cursor = await self._connection.execute(

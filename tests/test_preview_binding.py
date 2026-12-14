@@ -289,3 +289,101 @@ def test_control_characters_in_a_snapshot_diff_are_escaped():
     )
 
     assert ("add", "+\\x1b[2Kx") in lines
+
+
+# Review fixes (docs/phase18-review.md).
+
+from jarvis.approvals.preview import snapshot  # noqa: E402
+from jarvis.tools.filesystem import WriteFileTool  # noqa: E402
+
+
+def _ws(root) -> list[dict]:
+    return [{"path": str(root), "enabled": True}]
+
+
+def test_a_change_of_line_endings_alone_is_shown_in_the_diff(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"a\r\nb\r\n")
+    preview = snapshot(
+        WriteFileTool(), json.dumps({"path": "a.txt", "content": "a\nb\n"}), _ws(tmp_path)
+    )
+
+    assert preview is not None and preview["diff"]
+    lines = describe_call(
+        "write_file", json.dumps({"path": "a.txt", "content": "a\nb\n"}), preview
+    )
+    assert ("del", "-a\\x0d") in lines
+    assert ("add", "+a") in lines
+
+
+def test_a_dropped_final_newline_is_shown_in_the_diff(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"a\nb\n")
+    preview = snapshot(
+        WriteFileTool(), json.dumps({"path": "a.txt", "content": "a\nb"}), _ws(tmp_path)
+    )
+
+    assert preview is not None
+    assert "\\ No newline at end of file" in preview["diff"]
+
+
+def test_a_file_that_cannot_be_read_gets_no_preview_instead_of_an_error(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "a.txt").write_bytes(b"old\n")
+
+    def deny(self, *args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("pathlib.Path.open", deny)
+    monkeypatch.setattr("pathlib.Path.read_bytes", deny)
+
+    assert (
+        snapshot(WriteFileTool(), json.dumps({"path": "a.txt", "content": "x"}), _ws(tmp_path))
+        is None
+    )
+
+
+def test_a_large_file_is_hashed_but_not_diffed(tmp_path, monkeypatch):
+    monkeypatch.setattr("jarvis.approvals.preview.MAX_DIFF_BYTES", 10)
+    data = b"0123456789abcdef\n"
+    (tmp_path / "a.txt").write_bytes(data)
+
+    preview = snapshot(
+        WriteFileTool(), json.dumps({"path": "a.txt", "content": "x"}), _ws(tmp_path)
+    )
+
+    assert preview == {
+        "path": str((tmp_path / "a.txt").resolve()),
+        "exists": True,
+        "sha256": sha(data),
+        "diff": None,
+    }
+
+
+def test_an_unreadable_write_target_fails_only_that_call(app, client, workspace, monkeypatch):
+    """The task goes on: the model is told the call did not run."""
+    (workspace / "a.txt").write_bytes(b"old\n")
+    monkeypatch.setattr("jarvis.tasks.queue.snapshot", lambda *a: None)
+    script(app, tool_reply(write("a.txt", "new\n")), text_reply("could not"))
+    task_id = submit(client)
+    [step] = waiting_steps(wait_for(client, task_id, paused))
+
+    approve(client, task_id, step["id"])
+    task = wait_for(client, task_id, finished)
+
+    assert task["status"] == "completed"
+    assert (workspace / "a.txt").read_bytes() == b"old\n"
+
+
+def test_the_approval_center_shows_each_request_tier_and_preview(app, client, workspace):
+    """Bulk approval only takes Batch calls, so a client of the approval center must be able
+    to see which ones those are, and what each would do."""
+    (workspace / "a.txt").write_bytes(b"old\n")
+    script(app, tool_reply(write("a.txt", "new\n")), text_reply("done"))
+    task_id = submit(client)
+    wait_for(client, task_id, paused)
+
+    items = client.get("/v1/approvals/center").json()
+
+    [item] = [i for i in items if i["task_id"] == task_id]
+    assert item["metadata"]["tier"] == "batch"
+    assert item["metadata"]["preview"]["sha256"] == sha(b"old\n")
